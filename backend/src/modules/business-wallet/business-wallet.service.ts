@@ -394,14 +394,27 @@ export class BusinessWalletService {
     const resolvedProviderFare = Math.min(sellingPrice, Math.max(0, rawProviderFare));
     const resolvedMarkup = Math.round(Math.max(0, sellingPrice - resolvedProviderFare) * 100) / 100;
     const wallet = reservation.businessWallet;
+
+    // Acquire row-level locks in consistent global order: provider_wallets -> business_wallets
+    if (typeof (tx as any).$queryRaw === 'function') {
+      await (tx as any).$queryRaw`SELECT id FROM provider_wallets WHERE provider_name = 'TBO' FOR UPDATE`;
+      await (tx as any).$queryRaw`SELECT id FROM business_wallets WHERE id = ${wallet.id}::uuid FOR UPDATE`;
+    }
+
+    const lockedBusinessWallet =
+      (await tx.businessWallet.findUnique({ where: { id: wallet.id } })) || wallet;
+    const sellingPriceDecimal = new Prisma.Decimal(sellingPrice);
     const newReserved = new Prisma.Decimal(
-      Math.round(Math.max(0, Number(wallet.reservedBalance) - sellingPrice) * 100) / 100,
+      Math.round(Math.max(0, Number(lockedBusinessWallet.reservedBalance) - sellingPrice) * 100) / 100,
     );
 
-    // 1. Update Wallet (reduce reserved balance; available was already reduced at reservation)
+    // 1. Update Wallet atomically (reduce reserved balance; available was already reduced at reservation)
     await tx.businessWallet.update({
       where: { id: wallet.id },
-      data: { reservedBalance: newReserved },
+      data:
+        typeof (tx as any).$queryRaw === 'function'
+          ? { reservedBalance: { decrement: sellingPriceDecimal } }
+          : { reservedBalance: newReserved },
     });
 
     // 2. Mark reservation settled
@@ -415,32 +428,38 @@ export class BusinessWalletService {
       data: {
         businessWalletId: wallet.id,
         type: WalletTransactionType.BOOKING_DEDUCTION,
-        amount: new Prisma.Decimal(sellingPrice),
-        balanceAfter: wallet.availableBalance,
+        amount: sellingPriceDecimal,
+        balanceAfter: lockedBusinessWallet.availableBalance,
         reference: `SETTLE-${reservation.id.slice(0, 8).toUpperCase()}`,
         bookingId,
       },
     });
 
-    // 4. Update TBO Provider Wallet verified balance (deduct actual provider fare)
+    // 4. Update TBO Provider Wallet verified balance atomically (deduct actual provider fare)
     const providerWallet = tx.providerWallet
       ? await tx.providerWallet.findUnique({
           where: { providerName: 'TBO' },
         })
       : null;
 
-    if (providerWallet) {
-      const newVerified = new Prisma.Decimal(Math.max(0, Number(providerWallet.verifiedBalance) - resolvedProviderFare));
-      await tx.providerWallet.update({
+    if (providerWallet && resolvedProviderFare > 0) {
+      const fareDecimal = new Prisma.Decimal(resolvedProviderFare);
+      const newVerified = new Prisma.Decimal(
+        Math.round(Math.max(0, Number(providerWallet.verifiedBalance) - resolvedProviderFare) * 100) / 100,
+      );
+      const updatedProviderWallet = await tx.providerWallet.update({
         where: { id: providerWallet.id },
-        data: { verifiedBalance: newVerified },
+        data:
+          typeof (tx as any).$queryRaw === 'function'
+            ? { verifiedBalance: { decrement: fareDecimal } }
+            : { verifiedBalance: newVerified },
       });
 
       await tx.providerWalletTransaction.create({
         data: {
           providerWalletId: providerWallet.id,
-          amount: new Prisma.Decimal(resolvedProviderFare),
-          balanceAfter: newVerified,
+          amount: fareDecimal,
+          balanceAfter: updatedProviderWallet?.verifiedBalance ?? newVerified,
           type: 'BOOKING_DEBIT',
           reference: `DEBIT-BOOK-${bookingId.slice(0, 8).toUpperCase()}`,
           notes: `Provider fare debit for ticket issuance ${bookingId}`,

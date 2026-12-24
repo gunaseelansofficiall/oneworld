@@ -38,6 +38,7 @@ export default function BookingCheckoutPage() {
 
   const [booking, setBooking] = useState<any>(null);
   const [wallet, setWallet] = useState<any>(null);
+  const [providerWallet, setProviderWallet] = useState<any>(null);
   const [userProfile, setUserProfile] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
@@ -55,14 +56,11 @@ export default function BookingCheckoutPage() {
     if (!bookingReference) return;
     setLoading(true);
 
-    const promises: Promise<any>[] = [
+    Promise.all([
       apiClient.get(`/bookings/${bookingReference}`),
       apiClient.get('/auth/me').catch(() => null),
-      apiClient.get('/business-wallet').catch(() => null),
-    ];
-
-    Promise.all(promises)
-      .then(([bookingRes, meRes, walletRes]) => {
+    ])
+      .then(async ([bookingRes, meRes]) => {
         const data = bookingRes?.data || bookingRes;
         setBooking(data);
         if (
@@ -73,13 +71,27 @@ export default function BookingCheckoutPage() {
           setCompletedResult(data);
         }
 
-        if (meRes) {
-          const me = meRes?.data || meRes;
+        const me = meRes ? meRes?.data || meRes : null;
+        if (me) {
           setUserProfile(me);
-          if (me?.role === 'SUPER_ADMIN') {
-            setPaymentMethod('BUSINESS_WALLET');
-          }
         }
+
+        const isDirectAdminBooking = me?.role === 'SUPER_ADMIN' && !data?.businessAccountId;
+
+        if (isDirectAdminBooking) {
+          setPaymentMethod('BUSINESS_WALLET');
+          const pwRes = await apiClient.get('/admin/provider-wallet').catch(() => null);
+          if (pwRes) {
+            setProviderWallet(pwRes?.data || pwRes);
+          }
+          return;
+        }
+
+        if (me?.role === 'SUPER_ADMIN' || data?.businessAccountId) {
+          setPaymentMethod('BUSINESS_WALLET');
+        }
+
+        const walletRes = await apiClient.get('/business-wallet').catch(() => null);
         if (walletRes) {
           const normalizedWallet = walletRes?.data || walletRes;
           setWallet(normalizedWallet);
@@ -89,9 +101,6 @@ export default function BookingCheckoutPage() {
           if (bType && bType !== 'INDIVIDUAL') {
             setPaymentMethod('BUSINESS_WALLET');
           }
-        } else if (data?.businessAccountId) {
-          // Super Admin booking on behalf of a Business Account
-          setPaymentMethod('BUSINESS_WALLET');
         }
       })
       .catch((err) => {
@@ -115,20 +124,34 @@ export default function BookingCheckoutPage() {
       return;
     }
 
-    if (paymentMethod === 'BUSINESS_WALLET' && !isSuperAdminDirect) {
-      const availableBalance = Number(
-        wallet?.wallet?.availableBalance ?? wallet?.balance ?? 0,
-      );
+    if (paymentMethod === 'BUSINESS_WALLET') {
+      const availableBalance = isSuperAdminDirect
+        ? Number(providerWallet?.unallocatedBalance ?? 0)
+        : Number(
+            wallet?.wallet?.availableBalance ??
+              wallet?.balance ??
+              booking?.businessAccount?.wallet?.availableBalance ??
+              booking?.businessAccount?.wallet?.balance ??
+              0,
+          );
       const payableAmount = Number(booking?.totalSellingPrice ?? 0);
       if (availableBalance < payableAmount) {
         setError(
-          `Insufficient Business Wallet balance. Available: ${formatCurrency(
-            availableBalance,
-            'INR',
-          )}, Required: ${formatCurrency(
-            payableAmount,
-            'INR',
-          )}. Please contact Super Admin for wallet allocation.`,
+          isSuperAdminDirect
+            ? `Insufficient Central Provider Pool balance. Available: ${formatCurrency(
+                availableBalance,
+                'INR',
+              )}, Required: ${formatCurrency(
+                payableAmount,
+                'INR',
+              )}. Please record and verify a provider top-up.`
+            : `Insufficient Business Wallet balance. Available: ${formatCurrency(
+                availableBalance,
+                'INR',
+              )}, Required: ${formatCurrency(
+                payableAmount,
+                'INR',
+              )}. Please contact Super Admin for wallet allocation.`,
         );
         return;
       }
@@ -211,13 +234,15 @@ export default function BookingCheckoutPage() {
     wallet?.businessAccountId || wallet?.businessAccount || activeRecord?.businessAccountId,
   );
   const canSettleWithWallet = isB2BUser || userProfile?.role === 'SUPER_ADMIN';
-  const availableBal = Number(
-    wallet?.wallet?.availableBalance ??
-      wallet?.balance ??
-      activeRecord?.businessAccount?.wallet?.availableBalance ??
-      activeRecord?.businessAccount?.wallet?.balance ??
-      0,
-  );
+  const availableBal = isSuperAdminDirect
+    ? Number(providerWallet?.unallocatedBalance ?? 0)
+    : Number(
+        wallet?.wallet?.availableBalance ??
+          wallet?.balance ??
+          activeRecord?.businessAccount?.wallet?.availableBalance ??
+          activeRecord?.businessAccount?.wallet?.balance ??
+          0,
+      );
   const businessAccountName =
     wallet?.businessAccountName ||
     wallet?.businessAccount?.name ||
@@ -731,7 +756,11 @@ export default function BookingCheckoutPage() {
                   <div className="flex items-center justify-between font-bold">
                     <div className="flex items-center gap-1.5">
                       <Wallet className="w-4 h-4" />
-                      <span>{businessAccountName || 'Business Wallet'} Balance:</span>
+                      <span>
+                        {isSuperAdminDirect
+                          ? 'Central Provider Pool Balance:'
+                          : `${businessAccountName || 'Business Wallet'} Balance:`}
+                      </span>
                     </div>
                     <span className="text-sm font-mono">{formatCurrency(availableBal, currency)}</span>
                   </div>
@@ -740,8 +769,9 @@ export default function BookingCheckoutPage() {
                     <div className="flex items-start gap-1.5 text-rose-700">
                       <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                       <span>
-                        Insufficient funds to complete this booking. You need{' '}
-                        {formatCurrency(totalAmount - availableBal, 'INR')} more in allocated credit. Please contact Super Admin.
+                        {isSuperAdminDirect
+                          ? `Insufficient funds in Central Provider Pool. You need ${formatCurrency(totalAmount - availableBal, currency)} more. Please record and verify a provider top-up.`
+                          : `Insufficient funds to complete this booking. You need ${formatCurrency(totalAmount - availableBal, 'INR')} more in allocated credit. Please contact Super Admin.`}
                       </span>
                     </div>
                   ) : (

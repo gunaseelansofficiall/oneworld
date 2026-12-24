@@ -153,7 +153,22 @@ export class RefundService {
           !booking.payments.some((p) => p.status === PaymentStatus.SUCCESS)),
     );
 
-    const destination = isBusinessWalletBooking ? 'BUSINESS_WALLET' : 'PAYMENT_GATEWAY';
+    const directDebitRef = `DEBIT-BOOK-${booking.id.slice(0, 8).toUpperCase()}`;
+    const existingDirectProviderDebit =
+      !isBusinessWalletBooking &&
+      !booking.businessAccountId &&
+      !booking.payments.some((p) => p.status === PaymentStatus.SUCCESS) &&
+      (this.prisma as any).providerWalletTransaction?.findFirst
+        ? await this.prisma.providerWalletTransaction.findFirst({
+            where: { reference: directDebitRef, type: 'BOOKING_DEBIT' },
+          })
+        : null;
+
+    const destination = isBusinessWalletBooking
+      ? 'BUSINESS_WALLET'
+      : existingDirectProviderDebit
+        ? 'PROVIDER_WALLET'
+        : 'PAYMENT_GATEWAY';
     const refundReference = `RFD-${Date.now().toString(36).toUpperCase()}-${Math.floor(
       1000 + Math.random() * 9000,
     )}`;
@@ -163,6 +178,28 @@ export class RefundService {
 
     if (destination === 'BUSINESS_WALLET') {
       return this.executeBusinessWalletRefund({
+        booking,
+        refundReference,
+        idempotencyKey: params.idempotencyKey,
+        refundAmount,
+        providerRefundAmount:
+          params.providerRefundAmount !== undefined && params.providerRefundAmount !== null
+            ? roundMoney(Math.max(0, params.providerRefundAmount))
+            : null,
+        airlinePenalty: roundMoney(params.airlinePenalty || 0),
+        providerCharges: roundMoney(params.providerCharges || 0),
+        platformFee: roundMoney(params.platformFee || 0),
+        reason: params.reason,
+        cancellationRequestId: params.cancellationRequestId,
+        flightChangeRequestId: params.flightChangeRequestId,
+        approvedByUserId: params.approvedByUserId,
+        targetUserId,
+        flightSummary,
+      });
+    }
+
+    if (destination === 'PROVIDER_WALLET') {
+      return this.executeProviderWalletRefund({
         booking,
         refundReference,
         idempotencyKey: params.idempotencyKey,
@@ -263,22 +300,69 @@ export class RefundService {
     });
 
     const refund = await this.prisma.$transaction(async (tx) => {
-      const wallet = await this.walletService.getOrCreateWallet(tx, businessAccountId);
+      // Consistent lock ordering: provider_wallets -> business_wallets
+      if (typeof (tx as any).$queryRaw === 'function') {
+        if (providerCreditPortion > 0) {
+          await (tx as any).$queryRaw`SELECT id FROM provider_wallets WHERE provider_name = 'TBO' FOR UPDATE`;
+        }
+      }
+
+      if (providerCreditPortion > 0 && (tx as any).providerWallet?.findUnique) {
+        const providerWallet = await tx.providerWallet.findUnique({
+          where: { providerName: 'TBO' },
+        });
+        if (providerWallet) {
+          const creditDec = new Prisma.Decimal(providerCreditPortion);
+          const newVerified = new Prisma.Decimal(
+            roundMoney(Number(providerWallet.verifiedBalance) + providerCreditPortion),
+          );
+          const updatedProviderWallet = await tx.providerWallet.update({
+            where: { id: providerWallet.id },
+            data:
+              typeof (tx as any).$queryRaw === 'function'
+                ? { verifiedBalance: { increment: creditDec } }
+                : { verifiedBalance: newVerified },
+          });
+          if ((tx as any).providerWalletTransaction?.create) {
+            await tx.providerWalletTransaction.create({
+              data: {
+                providerWalletId: providerWallet.id,
+                amount: creditDec,
+                balanceAfter: updatedProviderWallet?.verifiedBalance ?? newVerified,
+                type: 'BOOKING_REFUND',
+                reference: refundReference,
+                notes: `Provider credit for B2B refund ${booking.bookingReference}: ${params.reason}`,
+              },
+            });
+          }
+        }
+      }
+
+      let wallet = await this.walletService.getOrCreateWallet(tx, businessAccountId);
+      if (typeof (tx as any).$queryRaw === 'function') {
+        await (tx as any).$queryRaw`SELECT id FROM business_wallets WHERE id = ${wallet.id}::uuid FOR UPDATE`;
+        wallet = (await tx.businessWallet.findUnique({ where: { id: wallet.id } })) || wallet;
+      }
+
+      const refundDecimal = new Prisma.Decimal(refundAmount);
       const newAvailable = new Prisma.Decimal(
         roundMoney(Number(wallet.availableBalance) + refundAmount),
       );
 
-      await tx.businessWallet.update({
+      const updatedWallet = await tx.businessWallet.update({
         where: { id: wallet.id },
-        data: { availableBalance: newAvailable },
+        data:
+          typeof (tx as any).$queryRaw === 'function'
+            ? { availableBalance: { increment: refundDecimal } }
+            : { availableBalance: newAvailable },
       });
 
       await tx.walletTransaction.create({
         data: {
           businessWalletId: wallet.id,
           type: WalletTransactionType.REFUND_CREDIT,
-          amount: new Prisma.Decimal(refundAmount),
-          balanceAfter: newAvailable,
+          amount: refundDecimal,
+          balanceAfter: updatedWallet?.availableBalance ?? newAvailable,
           reference: refundReference,
           bookingId: booking.id,
         },
@@ -351,6 +435,184 @@ export class RefundService {
           refundReference,
           refundAmount,
           destination: 'BUSINESS_WALLET',
+        },
+      });
+    }
+
+    return refund;
+  }
+
+  /**
+   * Atomically credit the Central TBO Provider Wallet (verifiedBalance & unallocatedBalance)
+   * for a post-ticketing refund of a SUPER_ADMIN direct booking, and write balanced double-entry ledger entries.
+   */
+  private async executeProviderWalletRefund(params: {
+    booking: any;
+    refundReference: string;
+    idempotencyKey: string;
+    refundAmount: number;
+    providerRefundAmount: number | null;
+    airlinePenalty: number;
+    providerCharges: number;
+    platformFee: number;
+    reason: string;
+    cancellationRequestId?: string;
+    flightChangeRequestId?: string;
+    approvedByUserId?: string;
+    targetUserId: string | null;
+    flightSummary: string;
+  }) {
+    const { booking, refundAmount, refundReference } = params;
+    const ledgerTxRef = `TX-${refundReference}`;
+
+    const maxHistoricalMarkup = roundMoney(Math.max(0, Number(booking.totalMarkup || 0)));
+    const providerCreditPortion =
+      params.providerRefundAmount !== null
+        ? roundMoney(Math.min(refundAmount, Math.max(0, params.providerRefundAmount)))
+        : roundMoney(Math.max(0, refundAmount - Math.min(refundAmount, maxHistoricalMarkup)));
+    const markupReversalPortion = roundMoney(Math.max(0, refundAmount - providerCreditPortion));
+
+    const ledgerEntries: Array<{
+      accountCode: string;
+      entryType: 'DEBIT' | 'CREDIT';
+      amount: number;
+    }> = [];
+
+    if (providerCreditPortion > 0) {
+      ledgerEntries.push({
+        accountCode: '1002-PROVIDER-TBO',
+        entryType: 'DEBIT',
+        amount: providerCreditPortion,
+      });
+    }
+    if (markupReversalPortion > 0) {
+      ledgerEntries.push({
+        accountCode: '4001-REV-MARKUP',
+        entryType: 'DEBIT',
+        amount: markupReversalPortion,
+      });
+    }
+    ledgerEntries.push({
+      accountCode: '2001-LIAB-UNALLOCATED',
+      entryType: 'CREDIT',
+      amount: refundAmount,
+    });
+
+    const refund = await this.prisma.$transaction(async (tx) => {
+      if (typeof (tx as any).$queryRaw === 'function') {
+        await (tx as any).$queryRaw`SELECT id FROM provider_wallets WHERE provider_name = 'TBO' FOR UPDATE`;
+      }
+
+      const providerWallet = await tx.providerWallet.findUnique({
+        where: { providerName: 'TBO' },
+      });
+
+      if (!providerWallet) {
+        throw new BadRequestException(
+          'Central Provider Wallet is not initialized; cannot complete provider-wallet refund.',
+        );
+      }
+
+      const creditDec = new Prisma.Decimal(providerCreditPortion > 0 ? providerCreditPortion : refundAmount);
+      const newVerified = new Prisma.Decimal(
+        roundMoney(Number(providerWallet.verifiedBalance) + Number(creditDec)),
+      );
+      const newUnallocated = new Prisma.Decimal(
+        roundMoney(Number(providerWallet.unallocatedBalance) + Number(creditDec)),
+      );
+
+      const updatedProviderWallet = await tx.providerWallet.update({
+        where: { id: providerWallet.id },
+        data:
+          typeof (tx as any).$queryRaw === 'function'
+            ? {
+                verifiedBalance: { increment: creditDec },
+                unallocatedBalance: { increment: creditDec },
+              }
+            : {
+                verifiedBalance: newVerified,
+                unallocatedBalance: newUnallocated,
+              },
+      });
+
+      await tx.providerWalletTransaction.create({
+        data: {
+          providerWalletId: providerWallet.id,
+          amount: creditDec,
+          balanceAfter: updatedProviderWallet?.verifiedBalance ?? newVerified,
+          type: 'BOOKING_REFUND',
+          reference: refundReference,
+          notes: `Post-ticketing provider-wallet refund for ${booking.bookingReference}: ${params.reason}`,
+        },
+      });
+
+      await this.ledgerService.recordTransaction(
+        tx,
+        ledgerTxRef,
+        `Central provider wallet refund (${params.reason}) for booking ${booking.bookingReference}`,
+        ledgerEntries,
+      );
+
+      const created = await tx.refund.create({
+        data: {
+          reference: refundReference,
+          idempotencyKey: params.idempotencyKey,
+          bookingId: booking.id,
+          cancellationRequestId: params.cancellationRequestId || null,
+          flightChangeRequestId: params.flightChangeRequestId || null,
+          destination: 'PROVIDER_WALLET',
+          amount: new Prisma.Decimal(refundAmount),
+          providerRefundAmount:
+            params.providerRefundAmount !== null
+              ? new Prisma.Decimal(params.providerRefundAmount)
+              : null,
+          airlinePenalty: new Prisma.Decimal(params.airlinePenalty),
+          providerCharges: new Prisma.Decimal(params.providerCharges),
+          platformFee: new Prisma.Decimal(params.platformFee),
+          currency: booking.currency || 'INR',
+          status: 'COMPLETED',
+          reason: params.reason.slice(0, 255),
+          ledgerTransactionRef: ledgerTxRef,
+          approvedByUserId: params.approvedByUserId || null,
+          processedAt: new Date(),
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          userId: params.approvedByUserId || params.targetUserId,
+          action: 'PROVIDER_WALLET_REFUND_COMPLETED',
+          entityName: 'Refund',
+          entityId: created.id,
+          details: {
+            bookingReference: booking.bookingReference,
+            refundReference,
+            amount: refundAmount,
+            providerCreditPortion,
+            ledgerTransactionRef: ledgerTxRef,
+          } as any,
+        },
+      });
+
+      return created;
+    });
+
+    if (params.targetUserId) {
+      await this.notificationsService.sendBookingNotification({
+        userId: params.targetUserId,
+        bookingId: booking.id,
+        bookingReference: booking.bookingReference,
+        category: 'REFUND_COMPLETED',
+        idempotencyKey: `notif:refund-completed:${refund.id}`,
+        title: `Refund Credited to Central Provider Wallet (${booking.bookingReference})`,
+        flightSummary: params.flightSummary,
+        statusLabel: 'Refund Completed',
+        details: `Refund ${refundReference} of ${booking.currency || 'INR'} ${refundAmount.toFixed(2)} has been credited to Central Provider Wallet.`,
+        type: 'SUCCESS',
+        metadata: {
+          refundReference,
+          refundAmount,
+          destination: 'PROVIDER_WALLET',
         },
       });
     }

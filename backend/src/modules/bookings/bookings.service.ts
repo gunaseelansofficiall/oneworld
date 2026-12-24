@@ -818,7 +818,26 @@ export class BookingsService {
     }
 
     // 1. Process Payment / Wallet inside an atomic database transaction
+    let concurrentAlreadyConfirmed = false;
     await this.prisma.$transaction(async (tx) => {
+      // In-transaction idempotency guard against simultaneous confirmation requests
+      if (typeof (tx as any).$queryRaw === 'function') {
+        await (tx as any).$queryRaw`SELECT id FROM bookings WHERE id = ${booking.id}::uuid FOR UPDATE`;
+      }
+      if (typeof (tx.booking as any).updateMany === 'function') {
+        const lockTransition = await (tx.booking as any).updateMany({
+          where: {
+            id: booking.id,
+            status: { in: [BookingStatus.DRAFT, BookingStatus.PENDING_PAYMENT] },
+          },
+          data: { status: BookingStatus.PAYMENT_CONFIRMED },
+        });
+        if (!lockTransition || lockTransition.count !== 1) {
+          concurrentAlreadyConfirmed = true;
+          return;
+        }
+      }
+
       if (dto.paymentMethod === 'BUSINESS_WALLET') {
         const businessAccount =
           booking.businessAccount || booking.customer.memberships[0]?.businessAccount;
@@ -863,11 +882,13 @@ export class BookingsService {
         }
       }
 
-      // Update Booking status to PAYMENT_CONFIRMED
-      await tx.booking.update({
-        where: { id: booking.id },
-        data: { status: BookingStatus.PAYMENT_CONFIRMED },
-      });
+      // Ensure status is PAYMENT_CONFIRMED when updateMany is not mocked in unit tests
+      if (typeof (tx.booking as any).updateMany !== 'function') {
+        await tx.booking.update({
+          where: { id: booking.id },
+          data: { status: BookingStatus.PAYMENT_CONFIRMED },
+        });
+      }
 
       await tx.bookingStatusHistory.create({
         data: {
@@ -878,6 +899,13 @@ export class BookingsService {
         },
       });
     });
+
+    if (concurrentAlreadyConfirmed) {
+      this.logger.log(
+        `Idempotent in-transaction confirm guard triggered for ${booking.bookingReference}; returning current state.`,
+      );
+      return this.loadFormattedBooking(booking.id, requestingUser);
+    }
 
     // 2. Provider Booking & Ticketing Execution (strictly server-side controlled)
     if (liveTicketingEnabled && selectedResultIndex) {

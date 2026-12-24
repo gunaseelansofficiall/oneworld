@@ -169,15 +169,15 @@ export class ProviderWalletService {
       });
 
       // 4. Double-entry ledger:
-      // Debit: 1002-PROVIDER-TBO (Asset)
-      // Credit: 1001-BANK-ONEWORLD (Asset / Bank Funding)
+      // Debit: 1002-PROVIDER-TBO (Asset: Central TBO Provider Deposit)
+      // Credit: 2001-LIAB-UNALLOCATED (Liability: Unallocated Verified Provider Pool)
       await this.ledgerService.recordTransaction(
         tx,
         `TX-TOPUP-${topup.id.slice(0, 8).toUpperCase()}`,
         `Verified TBO deposit of ₹${amountNumber.toFixed(2)} via ref ${topup.bankReference}`,
         [
           { accountCode: '1002-PROVIDER-TBO', entryType: 'DEBIT', amount: amountNumber },
-          { accountCode: '1001-BANK-ONEWORLD', entryType: 'CREDIT', amount: amountNumber },
+          { accountCode: '2001-LIAB-UNALLOCATED', entryType: 'CREDIT', amount: amountNumber },
         ],
       );
 

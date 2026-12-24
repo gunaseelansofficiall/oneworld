@@ -174,6 +174,39 @@ export function InlineBookingModal({
     };
   }, []);
 
+  // Hydrate Central Provider Pool balance when an authenticated SUPER_ADMIN opens the modal without a pre-loaded balance
+  useEffect(() => {
+    if (
+      !isAuthenticated ||
+      effectiveAccountType !== 'SUPER_ADMIN' ||
+      effectiveAccountDetails?.id ||
+      effectiveAccountDetails?.walletBalance !== undefined
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    apiClient
+      .get('/admin/provider-wallet')
+      .then((pwRes: any) => {
+        if (cancelled) return;
+        const pwData = pwRes?.data || pwRes;
+        setEffectiveAccountDetails((prev) => ({
+          ...prev,
+          name: prev?.name || 'Central Provider Pool',
+          walletBalance: Number(pwData?.unallocatedBalance ?? 0),
+        }));
+        setPaymentMethod('BUSINESS_WALLET');
+      })
+      .catch(() => {
+        // Keep fallback
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthenticated, effectiveAccountType, effectiveAccountDetails?.id, effectiveAccountDetails?.walletBalance]);
+
   // Pre-fill inline login/signup form from passenger contact details when entering Step 3
   useEffect(() => {
     if (step === 3 && !isAuthenticated) {
@@ -213,7 +246,19 @@ export function InlineBookingModal({
             ? 'SUPER_ADMIN'
             : data.user.businessAccountType || 'INDIVIDUAL';
         setEffectiveAccountType(resolvedType);
-        if (resolvedType === 'TRAVEL_AGENCY' || resolvedType === 'CORPORATE') {
+        if (resolvedType === 'SUPER_ADMIN') {
+          try {
+            const pwRes: any = await apiClient.get('/admin/provider-wallet');
+            const pwData = pwRes?.data || pwRes;
+            setEffectiveAccountDetails({
+              name: 'Central Provider Pool',
+              walletBalance: Number(pwData?.unallocatedBalance ?? 0),
+            });
+            setPaymentMethod('BUSINESS_WALLET');
+          } catch {
+            setPaymentMethod('BUSINESS_WALLET');
+          }
+        } else if (resolvedType === 'TRAVEL_AGENCY' || resolvedType === 'CORPORATE') {
           try {
             const walletRes: any = await apiClient.get('/business-wallet');
             const walletData = walletRes?.data || walletRes;
@@ -1134,7 +1179,7 @@ export function InlineBookingModal({
                       </div>
                       <div className="text-slate-500">
                         {effectiveAccountType === 'SUPER_ADMIN' && !effectiveAccountDetails?.id
-                          ? 'Available Provider Pool: '
+                          ? 'Central Provider Pool Balance: '
                           : 'Available Balance: '}
                         <strong className="text-emerald-700 font-mono">
                           {formatCurrency(availableWallet)}
