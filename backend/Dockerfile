@@ -22,7 +22,7 @@ ENV API_PORT=4000
 
 # Run as non-root user and prepare writable storage directory for company logos
 RUN addgroup --system --gid 1001 nestjs && adduser --system --uid 1001 nestjs \
-  && mkdir -p /app/storage/company-logos \
+  && mkdir -p /app/storage/company-logos /app/storage/tbo-artifacts \
   && chown -R nestjs:nestjs /app/storage
 
 COPY --from=builder /app/node_modules ./node_modules

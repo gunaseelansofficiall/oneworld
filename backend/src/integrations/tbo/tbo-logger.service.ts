@@ -27,8 +27,20 @@ export class TboLoggerService {
   private readonly baseArtifactsDir: string;
 
   constructor() {
-    this.baseArtifactsDir = path.resolve(process.cwd(), '../../artifacts/tbo');
+    this.baseArtifactsDir = this.resolveBaseArtifactsDir();
     this.ensureDirectories();
+  }
+
+  private resolveBaseArtifactsDir(): string {
+    const configured = process.env.TBO_ARTIFACTS_DIR?.trim();
+    if (configured) {
+      return path.resolve(configured);
+    }
+    const repoArtifactsDir = path.resolve(process.cwd(), '../artifacts/tbo');
+    if (fs.existsSync(path.resolve(process.cwd(), '../artifacts'))) {
+      return repoArtifactsDir;
+    }
+    return path.resolve(process.cwd(), 'storage', 'tbo-artifacts');
   }
 
   private ensureDirectories() {
@@ -42,8 +54,14 @@ export class TboLoggerService {
     ];
 
     for (const dir of dirs) {
-      if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
+      try {
+        if (!fs.existsSync(dir)) {
+          fs.mkdirSync(dir, { recursive: true });
+        }
+      } catch (err: any) {
+        this.logger.warn(
+          `Unable to create TBO artifacts directory "${dir}": ${err?.message || err}`,
+        );
       }
     }
   }
