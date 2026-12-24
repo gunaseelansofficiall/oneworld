@@ -253,8 +253,8 @@ export async function loadDatabaseUrlFromSecrets(
 
 export function resolvePrismaBinaryPath(cwd = process.cwd()): string {
   const candidates = [
-    path.resolve(cwd, 'apps', 'api', 'node_modules', '.bin', 'prisma'),
     path.resolve(cwd, 'node_modules', '.bin', 'prisma'),
+    path.resolve(cwd, 'backend', 'node_modules', '.bin', 'prisma'),
   ];
   return candidates.find((p) => fs.existsSync(p)) || candidates[0];
 }
