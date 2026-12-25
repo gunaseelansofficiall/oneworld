@@ -44,7 +44,9 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
       throw new UnauthorizedException('User account is inactive or not found.');
     }
 
-    const primaryMembership = user.customer?.memberships?.[0];
+    const memberships = user.customer?.memberships || [];
+    const primaryMembership =
+      memberships.find((m) => m.isOwner) || memberships[0];
     const businessAccount = primaryMembership?.businessAccount;
 
     return {
@@ -56,6 +58,8 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
       lastName: user.customer?.lastName,
       businessAccountId: businessAccount?.id || null,
       businessAccountType: businessAccount?.type || (user.role === 'SUPER_ADMIN' ? 'SUPER_ADMIN' : 'INDIVIDUAL'),
+      businessAccountStatus: businessAccount?.status || null,
+      canBookWithWallet: primaryMembership ? primaryMembership.canBookWithWallet : undefined,
       businessWalletId: businessAccount?.wallet?.id || null,
     };
   }

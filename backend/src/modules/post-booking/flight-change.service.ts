@@ -2,12 +2,14 @@ import {
   Injectable,
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   NotFoundException,
   Logger,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { TboClient } from '../../integrations/tbo/tbo.client';
+import { canExecutePostBooking, getTboConfig } from '../../integrations/tbo/tbo.config';
 import { FlightsService } from '../flights/flights.service';
 import { EticketPdfService } from '../bookings/eticket-pdf.service';
 import { BusinessWalletService } from '../business-wallet/business-wallet.service';
@@ -62,7 +64,7 @@ export class FlightChangeService {
   ) {}
 
   private isLivePostBookingEnabled(): boolean {
-    return process.env.TBO_LIVE_TICKETING_ENABLED === 'true';
+    return canExecutePostBooking(getTboConfig());
   }
 
   private getWalletLiabilityCode(accountType?: string | null): string {
@@ -425,6 +427,16 @@ export class FlightChangeService {
     const booking = await this.loadAuthorizedBooking(reference, user);
     const isSuperAdmin = user?.role === 'SUPER_ADMIN';
 
+    if (
+      !isSuperAdmin &&
+      booking.businessAccount?.status &&
+      booking.businessAccount.status !== 'ACTIVE'
+    ) {
+      throw new ForbiddenException(
+        `Business account is ${booking.businessAccount.status} and cannot confirm flight changes.`,
+      );
+    }
+
     const changeReq = await this.prisma.flightChangeRequest.findFirst({
       where: {
         id: requestId,
@@ -436,94 +448,255 @@ export class FlightChangeService {
       throw new NotFoundException(`Flight change request ${requestId} not found for booking ${reference}.`);
     }
 
-    if (changeReq.status !== 'QUOTED') {
-      // Idempotent return if already submitted with same key
-      if (dto.idempotencyKey && changeReq.idempotencyKey === dto.idempotencyKey) {
-        return {
-          idempotentReplay: true,
-          flightChangeRequest: this.sanitizeFlightChangeRequest(changeReq, isSuperAdmin),
-        };
-      }
-      throw new ConflictException(
-        `Flight change request ${changeReq.reference} cannot be confirmed from status ${changeReq.status}.`,
+    const amountPayable = roundMoney(Number(changeReq.amountPayable || 0));
+    const useWallet = Boolean(
+      booking.businessAccountId &&
+        (dto.paymentMethod === 'BUSINESS_WALLET' || !dto.paymentMethod),
+    );
+
+    if (
+      amountPayable > 0 &&
+      useWallet &&
+      !isSuperAdmin &&
+      user?.canBookWithWallet === false
+    ) {
+      throw new ForbiddenException(
+        'Your business account membership does not have permission to spend from the business wallet.',
       );
     }
 
-    if (changeReq.quoteExpiresAt && new Date(changeReq.quoteExpiresAt).getTime() < Date.now()) {
+    const paymentTxRef = `CHG-PAY-${changeReq.reference}`;
+    const ledgerTxRef = `TX-CHGPAY-${changeReq.reference}`;
+    let settledPaymentId: string | null = null;
+    let idempotentReplayReq: any = null;
+    let quoteExpired = false;
+
+    if (amountPayable > 0 && !useWallet) {
+      // Check status before mutating for non-wallet bookings
+      if (changeReq.status !== 'QUOTED') {
+        if (dto.idempotencyKey && changeReq.idempotencyKey === dto.idempotencyKey) {
+          return {
+            idempotentReplay: true,
+            flightChangeRequest: this.sanitizeFlightChangeRequest(changeReq, isSuperAdmin),
+          };
+        }
+        throw new ConflictException(
+          `Flight change request ${changeReq.reference} cannot be confirmed from status ${changeReq.status}.`,
+        );
+      }
+
+      if (changeReq.quoteExpiresAt && new Date(changeReq.quoteExpiresAt).getTime() < Date.now()) {
+        await this.prisma.flightChangeRequest.update({
+          where: { id: changeReq.id },
+          data: { status: 'CANCELLED', providerRemarks: 'Change fare quote expired before confirmation.' },
+        });
+        throw new BadRequestException(
+          'This flight change quote has expired. Please search and re-quote the alternative flight.',
+        );
+      }
+
+      // Non-wallet bookings have no active online payment gateway; move to manual reconciliation
       await this.prisma.flightChangeRequest.update({
         where: { id: changeReq.id },
-        data: { status: 'CANCELLED', providerRemarks: 'Change fare quote expired before confirmation.' },
+        data: {
+          status: 'PAYMENT_PENDING',
+          rawProviderResponse: {
+            reason:
+              'Additional fare difference requires manual offline settlement (no online payment gateway enabled).',
+          } as any,
+        },
       });
       throw new BadRequestException(
-        'This flight change quote has expired. Please search and re-quote the alternative flight.',
+        'Additional fare difference for non-wallet bookings cannot be settled online. The reschedule request has been kept pending manual reconciliation.',
       );
     }
 
-    const amountPayable = roundMoney(Number(changeReq.amountPayable || 0));
-    let settledPaymentId: string | null = null;
+    // Lock the FlightChangeRequest row, verify status/expiry/idempotency, transition QUOTED -> IN_PROGRESS,
+    // and atomically debit BusinessWallet with FOR UPDATE + conditional gte guard.
+    await this.prisma.$transaction(async (tx) => {
+      if (typeof (tx as any).$queryRaw === 'function') {
+        await (tx as any)
+          .$queryRaw`SELECT id FROM flight_change_requests WHERE id = ${changeReq.id} FOR UPDATE`;
+      }
 
-    if (amountPayable > 0) {
-      const useWallet = Boolean(
-        booking.businessAccountId &&
-          (dto.paymentMethod === 'BUSINESS_WALLET' || !dto.paymentMethod),
-      );
+      const lockedReq =
+        (await tx.flightChangeRequest.findUnique({ where: { id: changeReq.id } })) || changeReq;
 
-      if (useWallet) {
+      if (lockedReq.status !== 'QUOTED') {
+        const existingDebit =
+          amountPayable > 0 && useWallet
+            ? await tx.walletTransaction.findFirst({
+                where: { reference: paymentTxRef },
+              })
+            : null;
+
+        if (
+          existingDebit ||
+          (dto.idempotencyKey && lockedReq.idempotencyKey === dto.idempotencyKey)
+        ) {
+          idempotentReplayReq = lockedReq;
+          return;
+        }
+
+        throw new ConflictException(
+          `Flight change request ${lockedReq.reference} cannot be confirmed from status ${lockedReq.status}.`,
+        );
+      }
+
+      if (lockedReq.quoteExpiresAt && new Date(lockedReq.quoteExpiresAt).getTime() < Date.now()) {
+        await tx.flightChangeRequest.update({
+          where: { id: lockedReq.id },
+          data: {
+            status: 'CANCELLED',
+            providerRemarks: 'Change fare quote expired before confirmation.',
+          },
+        });
+        quoteExpired = true;
+        return;
+      }
+
+      // Atomically claim the QUOTED request so concurrent confirm calls cannot double-debit
+      if (typeof (tx.flightChangeRequest as any).updateMany === 'function') {
+        const claimed = await tx.flightChangeRequest.updateMany({
+          where: { id: lockedReq.id, status: 'QUOTED' },
+          data: { status: 'IN_PROGRESS' },
+        });
+        if (claimed && claimed.count === 0) {
+          const fresh = await tx.flightChangeRequest.findUnique({ where: { id: lockedReq.id } });
+          idempotentReplayReq = fresh || lockedReq;
+          return;
+        }
+      } else {
+        await tx.flightChangeRequest.update({
+          where: { id: lockedReq.id },
+          data: { status: 'IN_PROGRESS' },
+        });
+      }
+
+      if (amountPayable > 0 && useWallet) {
         const businessAccountId = booking.businessAccountId!;
         const walletLiabilityCode = this.getWalletLiabilityCode(booking.businessAccount?.type);
+        const amountPayableDecimal = new Prisma.Decimal(amountPayable);
 
-        await this.prisma.$transaction(async (tx) => {
-          const wallet = await this.walletService.getOrCreateWallet(tx, businessAccountId);
+        // Defensive idempotency guard: never debit twice for the same change reference
+        const existingDebit = await tx.walletTransaction.findFirst({
+          where: { reference: paymentTxRef },
+        });
+        if (existingDebit) {
+          idempotentReplayReq = lockedReq;
+          return;
+        }
+
+        const wallet = await this.walletService.getOrCreateWallet(tx, businessAccountId);
+        if (typeof (tx as any).$queryRaw === 'function') {
+          await (tx as any)
+            .$queryRaw`SELECT id FROM business_wallets WHERE id = ${wallet.id} FOR UPDATE`;
+        }
+
+        let balanceAfter: Prisma.Decimal;
+        if (typeof (tx.businessWallet as any).updateMany === 'function') {
+          const debited = await tx.businessWallet.updateMany({
+            where: {
+              id: wallet.id,
+              availableBalance: { gte: amountPayableDecimal },
+            },
+            data: {
+              availableBalance: { decrement: amountPayableDecimal },
+            },
+          });
+
+          if (debited.count === 0) {
+            const currentWallet =
+              (await tx.businessWallet.findUnique({ where: { id: wallet.id } })) || wallet;
+            const available = Number(currentWallet.availableBalance);
+            throw new BadRequestException(
+              `Insufficient business wallet balance for flight change difference. Available: ₹${available.toFixed(2)}, Required: ₹${amountPayable.toFixed(2)}.`,
+            );
+          }
+
+          const freshWallet = await tx.businessWallet.findUnique({ where: { id: wallet.id } });
+          balanceAfter = freshWallet
+            ? freshWallet.availableBalance
+            : new Prisma.Decimal(roundMoney(Number(wallet.availableBalance) - amountPayable));
+        } else {
           const available = Number(wallet.availableBalance);
           if (available < amountPayable) {
             throw new BadRequestException(
               `Insufficient business wallet balance for flight change difference. Available: ₹${available.toFixed(2)}, Required: ₹${amountPayable.toFixed(2)}.`,
             );
           }
-
-          const newAvailable = new Prisma.Decimal(roundMoney(available - amountPayable));
+          balanceAfter = new Prisma.Decimal(roundMoney(available - amountPayable));
           await tx.businessWallet.update({
             where: { id: wallet.id },
-            data: { availableBalance: newAvailable },
+            data: { availableBalance: balanceAfter },
           });
+        }
 
-          await tx.walletTransaction.create({
-            data: {
-              businessWalletId: wallet.id,
-              type: WalletTransactionType.BOOKING_DEDUCTION,
-              amount: new Prisma.Decimal(amountPayable),
-              balanceAfter: newAvailable,
-              reference: `CHG-PAY-${changeReq.reference}`,
-              bookingId: booking.id,
-            },
-          });
-
-          await this.ledgerService.recordTransaction(
-            tx,
-            `TX-CHGPAY-${changeReq.reference}`,
-            `Flight change fare difference debit for ${booking.bookingReference} (${changeReq.reference})`,
-            [
-              { accountCode: walletLiabilityCode, entryType: 'DEBIT', amount: amountPayable },
-              { accountCode: '1002-PROVIDER-TBO', entryType: 'CREDIT', amount: amountPayable },
-            ],
-          );
-        });
-      } else {
-        // Non-wallet bookings have no active online payment gateway; move to manual reconciliation
-        await this.prisma.flightChangeRequest.update({
-          where: { id: changeReq.id },
+        await tx.walletTransaction.create({
           data: {
-            status: 'PAYMENT_PENDING',
-            rawProviderResponse: {
-              reason:
-                'Additional fare difference requires manual offline settlement (no online payment gateway enabled).',
-            } as any,
+            businessWalletId: wallet.id,
+            type: WalletTransactionType.BOOKING_DEDUCTION,
+            amount: amountPayableDecimal,
+            balanceAfter,
+            reference: paymentTxRef,
+            bookingId: booking.id,
           },
         });
-        throw new BadRequestException(
-          'Additional fare difference for non-wallet bookings cannot be settled online. The reschedule request has been kept pending manual reconciliation.',
+
+        // Separate any verified positive incremental markup from provider fare difference
+        const priorMarkup = Number(
+          (booking as any).markupAmount ?? (booking as any).internalMarkup ?? 0,
+        );
+        const newMarkup = Number(lockedReq.internalNewMarkup ?? 0);
+        const rawMarkupDelta =
+          Number.isFinite(newMarkup) && Number.isFinite(priorMarkup) && newMarkup > priorMarkup
+            ? roundMoney(newMarkup - priorMarkup)
+            : 0;
+        const markupDelta = roundMoney(Math.max(0, Math.min(amountPayable, rawMarkupDelta)));
+        const providerPortion = roundMoney(amountPayable - markupDelta);
+
+        const ledgerEntries: Array<{
+          accountCode: string;
+          entryType: 'DEBIT' | 'CREDIT';
+          amount: number;
+        }> = [
+          { accountCode: walletLiabilityCode, entryType: 'DEBIT', amount: amountPayable },
+        ];
+        if (providerPortion > 0) {
+          ledgerEntries.push({
+            accountCode: '1002-PROVIDER-TBO',
+            entryType: 'CREDIT',
+            amount: providerPortion,
+          });
+        }
+        if (markupDelta > 0) {
+          ledgerEntries.push({
+            accountCode: '4001-REV-MARKUP',
+            entryType: 'CREDIT',
+            amount: markupDelta,
+          });
+        }
+
+        await this.ledgerService.recordTransaction(
+          tx,
+          ledgerTxRef,
+          `Flight change fare difference debit for ${booking.bookingReference} (${lockedReq.reference})`,
+          ledgerEntries,
         );
       }
+    });
+
+    if (quoteExpired) {
+      throw new BadRequestException(
+        'This flight change quote has expired. Please search and re-quote the alternative flight.',
+      );
+    }
+
+    if (idempotentReplayReq) {
+      return {
+        idempotentReplay: true,
+        flightChangeRequest: this.sanitizeFlightChangeRequest(idempotentReplayReq, isSuperAdmin),
+      };
     }
 
     // Ensure originalItinerarySnapshot is preserved permanently on the booking before any changes
@@ -676,6 +849,7 @@ export class FlightChangeService {
           include: {
             segments: true,
             customer: true,
+            businessAccount: true,
           },
         },
       },
@@ -700,13 +874,105 @@ export class FlightChangeService {
     const targetUserId = req.booking.customer?.userId || null;
 
     if (crStatus === 5) {
-      const rejected = await this.prisma.flightChangeRequest.update({
-        where: { id: req.id },
-        data: {
-          status: 'REJECTED',
-          providerRemarks: outer?.Remarks || 'Airline rejected the flight reissuance request.',
-          rawProviderResponse: statusRes as any,
-        },
+      const paymentTxRef = `CHG-PAY-${req.reference}`;
+      const refundTxRef = `CHG-REF-${req.reference}`;
+      const paymentLedgerRef = `TX-CHGPAY-${req.reference}`;
+      const refundLedgerRef = `TX-CHGREF-${req.reference}`;
+      let refundedAmount = 0;
+
+      const rejected = await this.prisma.$transaction(async (tx) => {
+        if (typeof (tx as any).$queryRaw === 'function') {
+          await (tx as any)
+            .$queryRaw`SELECT id FROM flight_change_requests WHERE id = ${req.id} FOR UPDATE`;
+        }
+
+        const updatedReq = await tx.flightChangeRequest.update({
+          where: { id: req.id },
+          data: {
+            status: 'REJECTED',
+            providerRemarks: outer?.Remarks || 'Airline rejected the flight reissuance request.',
+            rawProviderResponse: statusRes as any,
+          },
+        });
+
+        // Idempotently refund prior BusinessWallet debit on definitive TBO rejection (crStatus === 5)
+        const priorDebit = await tx.walletTransaction.findFirst({
+          where: { reference: paymentTxRef },
+        });
+        const existingRefund = priorDebit
+          ? await tx.walletTransaction.findFirst({
+              where: { reference: refundTxRef },
+            })
+          : null;
+
+        if (priorDebit && !existingRefund && priorDebit.businessWalletId) {
+          const refundAmt = roundMoney(Number(priorDebit.amount || 0));
+          if (refundAmt > 0) {
+            if (typeof (tx as any).$queryRaw === 'function') {
+              await (tx as any)
+                .$queryRaw`SELECT id FROM business_wallets WHERE id = ${priorDebit.businessWalletId} FOR UPDATE`;
+            }
+
+            const refundDecimal = new Prisma.Decimal(refundAmt);
+            const updatedWallet = await tx.businessWallet.update({
+              where: { id: priorDebit.businessWalletId },
+              data: {
+                availableBalance: { increment: refundDecimal },
+              },
+            });
+
+            await tx.walletTransaction.create({
+              data: {
+                businessWalletId: priorDebit.businessWalletId,
+                type: WalletTransactionType.REFUND_CREDIT,
+                amount: refundDecimal,
+                balanceAfter: updatedWallet.availableBalance,
+                reference: refundTxRef,
+                bookingId: req.bookingId,
+              },
+            });
+
+            // Reverse exact prior ledger entries if present, else fall back to standard liability reversal
+            const priorLedger =
+              typeof (tx.ledgerTransaction as any)?.findUnique === 'function'
+                ? await tx.ledgerTransaction.findUnique({
+                    where: { reference: paymentLedgerRef },
+                    include: { entries: { include: { account: true } } },
+                  })
+                : null;
+
+            const walletLiabilityCode = this.getWalletLiabilityCode(
+              (req.booking as any)?.businessAccount?.type,
+            );
+
+            const reversalEntries: Array<{
+              accountCode: string;
+              entryType: 'DEBIT' | 'CREDIT';
+              amount: number;
+            }> =
+              priorLedger && Array.isArray(priorLedger.entries) && priorLedger.entries.length >= 2
+                ? priorLedger.entries.map((entry: any) => ({
+                    accountCode: entry.account.code,
+                    entryType: entry.entryType === 'DEBIT' ? 'CREDIT' : 'DEBIT',
+                    amount: roundMoney(Number(entry.amount)),
+                  }))
+                : [
+                    { accountCode: '1002-PROVIDER-TBO', entryType: 'DEBIT', amount: refundAmt },
+                    { accountCode: walletLiabilityCode, entryType: 'CREDIT', amount: refundAmt },
+                  ];
+
+            await this.ledgerService.recordTransaction(
+              tx,
+              refundLedgerRef,
+              `Flight change rejection refund for ${req.booking.bookingReference} (${req.reference})`,
+              reversalEntries,
+            );
+
+            refundedAmount = refundAmt;
+          }
+        }
+
+        return updatedReq;
       });
 
       if (targetUserId) {
@@ -719,14 +985,20 @@ export class FlightChangeService {
           title: `Flight Change Unsuccessful (${req.booking.bookingReference})`,
           flightSummary: this.buildFlightSummary(req.booking.segments, req.booking.bookingReference),
           statusLabel: 'Flight Change Rejected',
-          details: `Flight change request ${rejected.reference} was declined by the airline. Your original itinerary remains unchanged.`,
+          details: `Flight change request ${rejected.reference} was declined by the airline.${refundedAmount > 0 ? ` ₹${refundedAmount.toFixed(2)} has been refunded to your business wallet.` : ''} Your original itinerary remains unchanged.`,
           requiredAction: 'Contact support if you need help selecting another flight.',
           type: 'ALERT',
-          metadata: { changeReference: rejected.reference },
+          metadata: { changeReference: rejected.reference, refundedAmount },
         });
       }
 
-      return { id: req.id, reference: req.reference, status: 'REJECTED', reconciled: true };
+      return {
+        id: req.id,
+        reference: req.reference,
+        status: 'REJECTED',
+        refundedAmount,
+        reconciled: true,
+      };
     }
 
     if (crStatus === 4) {

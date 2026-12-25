@@ -185,13 +185,21 @@ export class PendingBookingReconciliationService implements OnModuleInit, OnModu
   }
 
   /**
-   * Sweep all eligible PENDING_VERIFICATION bookings and reconcile against TBO GetBookingDetails.
-   * Never blindly retries TBO Ticket issuance.
+   * Sweep all eligible PENDING_VERIFICATION bookings and stale PAYMENT_CONFIRMED / BOOKED
+   * bookings (older than 2 minutes, indicating an interrupted process) and reconcile against
+   * TBO GetBookingDetails. Never blindly retries TBO Book or Ticket issuance.
    */
   async reconcilePendingBookingsBatch(limit = 25): Promise<ReconciliationSweepResult> {
+    const staleThreshold = new Date(Date.now() - 2 * 60 * 1000);
     const eligibleBookings = await this.prisma.booking.findMany({
       where: {
-        status: BookingStatus.PENDING_VERIFICATION,
+        OR: [
+          { status: BookingStatus.PENDING_VERIFICATION },
+          {
+            status: { in: [BookingStatus.PAYMENT_CONFIRMED, BookingStatus.BOOKED] },
+            updatedAt: { lt: staleThreshold },
+          },
+        ],
       },
       orderBy: { updatedAt: 'asc' },
       take: limit,

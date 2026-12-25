@@ -19,6 +19,7 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { AirlineLogo } from './airline-logo';
 import { formatCurrency } from '@/lib/utils';
+import { sanitizeFareRuleHtml } from '@/lib/sanitize-html';
 import { apiClient } from '@/lib/api-client';
 import { selectThreeTierFareOptions, type FareTierLabel } from './fare-tier-selector';
 
@@ -507,8 +508,7 @@ export function FareOptionsModal({
                       <div
                         className="whitespace-pre-line text-[11px] leading-relaxed"
                         dangerouslySetInnerHTML={{
-                          __html: String(rule.fareRuleDetail || 'Standard airline fare rules apply.')
-                            .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, ''),
+                          __html: sanitizeFareRuleHtml(rule.fareRuleDetail),
                         }}
                       />
                     </div>

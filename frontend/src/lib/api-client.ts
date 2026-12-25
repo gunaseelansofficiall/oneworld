@@ -118,6 +118,9 @@ apiClient.interceptors.response.use(
         : error.message || 'An unexpected error occurred';
     }
 
-    return Promise.reject(new Error(message));
+    const apiError = new Error(message) as Error & { status?: number; code?: string };
+    apiError.status = error.response?.status;
+    apiError.code = error.code;
+    return Promise.reject(apiError);
   },
 );

@@ -7,6 +7,7 @@ import {
 import { getSharedSecretsManagerClient } from '../config/production-secrets';
 import * as net from 'net';
 import { Logger } from '@nestjs/common';
+import { resolveAppEnvironment } from '../config/app-environment';
 
 export const QUEUE_NAMES = {
   PENDING_BOOKING_RECONCILIATION: 'pending-booking-reconciliation',
@@ -55,9 +56,21 @@ export function isRedisTlsEnabled(): boolean {
  * different queues across slots.
  */
 export function getBullMqQueuePrefix(queueName: string): string {
-  const base = (process.env.BULLMQ_KEY_PREFIX || 'bull')
+  const appEnv = resolveAppEnvironment();
+  const configured = (process.env.BULLMQ_KEY_PREFIX || '')
     .trim()
-    .replace(/[{}]/g, '') || 'bull';
+    .replace(/[{}]/g, '');
+  let base: string;
+  if (appEnv === 'STAGING') {
+    if (configured === 'bull') {
+      throw new Error(
+        'FATAL: BULLMQ_KEY_PREFIX cannot be "bull" in STAGING; staging queues must stay isolated from production.',
+      );
+    }
+    base = configured || 'bull-staging';
+  } else {
+    base = configured || 'bull';
+  }
   const safeTag = queueName.trim().replace(/[{}]/g, '');
   return `${base}:{${safeTag}}`;
 }
@@ -234,7 +247,14 @@ export interface BuiltBullMqConnectionConfig {
 }
 
 export function buildBullMqConnectionConfig(): BuiltBullMqConnectionConfig {
+  const appEnv = resolveAppEnvironment();
   const host = (process.env.REDIS_HOST || 'localhost').trim();
+  const prodRedisHost = (process.env.PRODUCTION_REDIS_HOST || '').trim().toLowerCase();
+  if (appEnv === 'STAGING' && prodRedisHost && host.toLowerCase() === prodRedisHost) {
+    throw new Error(
+      `FATAL: APP_ENVIRONMENT=STAGING refused BullMQ connection because REDIS_HOST (${host}) matches PRODUCTION_REDIS_HOST.`,
+    );
+  }
   const port = parseInt(process.env.REDIS_PORT || '6379', 10);
   const username =
     process.env.REDIS_USERNAME?.trim() || resolvedValkeySecret?.username || undefined;

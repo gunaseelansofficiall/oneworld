@@ -8,7 +8,12 @@ import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import fastifyHelmet from '@fastify/helmet';
 import fastifyCors from '@fastify/cors';
 import fastifyMultipart from '@fastify/multipart';
+import { loadBackendEnv } from './config/load-env';
 import { loadProductionRuntimeSecrets, isStrongSecret } from './config/production-secrets';
+import {
+  getAppEnvironmentConfig,
+  validatePreConnectionIsolation,
+} from './config/app-environment';
 import { HttpExceptionFilter } from './common/filters/http-exception.filter';
 import { TransformInterceptor } from './common/interceptors/transform.interceptor';
 import { LoggingInterceptor } from './common/interceptors/logging.interceptor';
@@ -17,7 +22,16 @@ async function bootstrap() {
   const logger = new Logger('Bootstrap');
 
   try {
+    const envResult = loadBackendEnv();
+    if (envResult.loaded) {
+      logger.log(`[EnvLoader] Loaded ${envResult.keysLoaded} keys from backend .env (override=false)`);
+    }
     await loadProductionRuntimeSecrets();
+    const envConfig = getAppEnvironmentConfig();
+    const dbIdentity = validatePreConnectionIsolation(envConfig);
+    logger.log(
+      `[AppEnvironment] Mode=${envConfig.appEnvironment} | DB=${dbIdentity.host || 'unconfigured'}/${dbIdentity.database || 'unconfigured'}`,
+    );
   } catch (err: any) {
     logger.error(`FATAL: ${err?.message || 'Unable to load required production secrets.'}`);
     process.exit(1);

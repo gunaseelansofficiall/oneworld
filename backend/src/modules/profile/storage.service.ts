@@ -7,6 +7,7 @@ import {
   Logger,
 } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service';
+import { resolveAppEnvironment } from '../../config/app-environment';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
@@ -78,6 +79,20 @@ export class StorageService {
       if (!this.s3BucketName) {
         throw new Error('S3_BUCKET_NAME is required when STORAGE_DRIVER=s3.');
       }
+      const appEnv = resolveAppEnvironment();
+      if (appEnv === 'STAGING') {
+        const prodBucket = (process.env.PRODUCTION_S3_BUCKET_NAME || '').trim();
+        if (prodBucket && prodBucket === this.s3BucketName && !this.s3Prefix.startsWith('staging')) {
+          throw new Error(
+            'FATAL: STAGING with STORAGE_DRIVER=s3 cannot share PRODUCTION_S3_BUCKET_NAME without a "staging" S3_PREFIX.',
+          );
+        }
+        if (!this.s3Prefix || !this.s3Prefix.startsWith('staging')) {
+          throw new Error(
+            'FATAL: STAGING with STORAGE_DRIVER=s3 requires S3_PREFIX starting with "staging" to prevent accessing production objects.',
+          );
+        }
+      }
       // Uses AWS SDK default credential provider chain (EC2 IAM Instance Profile in production)
       this.s3Client = new S3Client({ region: this.s3Region });
       this.logger.log(
@@ -140,6 +155,15 @@ export class StorageService {
     const filename = parts[logoIdx + 2];
     if (!UUID_REGEX.test(businessAccountId) || !/^[0-9a-f-]{36}\.(png|jpg|webp)$/i.test(filename)) {
       throw new ForbiddenException('Invalid file storage reference.');
+    }
+
+    if (resolveAppEnvironment() === 'STAGING' && this.driver === 's3') {
+      const expectedPrefix = this.s3Prefix ? `${this.s3Prefix}/` : 'staging/';
+      if (!s3Key.startsWith(expectedPrefix)) {
+        throw new ForbiddenException(
+          'STAGING cannot read or delete S3 objects outside its staging prefix.',
+        );
+      }
     }
 
     return businessAccountId;

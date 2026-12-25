@@ -13,6 +13,7 @@ import {
   PaymentStatus,
   WalletTransactionType,
 } from '../../common/types';
+import { assertStagingDatabaseIsolation } from '../../config/app-environment';
 
 function roundMoney(value: number): number {
   return Math.round((Number(value) + Number.EPSILON) * 100) / 100;
@@ -120,6 +121,8 @@ export class RefundService {
     if (refundAmount <= 0) {
       throw new BadRequestException('Refund amount must be strictly greater than zero.');
     }
+
+    await assertStagingDatabaseIsolation(this.prisma);
 
     // Idempotency guard: return existing refund if already created for this event
     const existing = await this.prisma.refund.findUnique({
@@ -700,6 +703,7 @@ export class RefundService {
    * Reconcile a single pending/processing/reconciliation-required refund (invoked by BullMQ worker or Super Admin).
    */
   async reconcileRefund(refundId: string, actorUserId?: string) {
+    await assertStagingDatabaseIsolation(this.prisma);
     const refund = await this.prisma.refund.findUnique({
       where: { id: refundId },
       include: {
@@ -782,6 +786,7 @@ export class RefundService {
    * Sweep pending/processing refunds for scheduled BullMQ worker.
    */
   async reconcilePendingRefunds(limit = 25) {
+    await assertStagingDatabaseIsolation(this.prisma);
     const pending = await this.prisma.refund.findMany({
       where: {
         status: { in: ['PENDING', 'PROCESSING', 'RECONCILIATION_REQUIRED'] },

@@ -1,6 +1,7 @@
 import { Injectable, Logger, NotFoundException, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service';
 import { getTboConfig, getTboStatusLabels } from '../../integrations/tbo/tbo.config';
+import { getAppEnvironmentConfig } from '../../config/app-environment';
 
 @Injectable()
 export class AdminService {
@@ -12,12 +13,17 @@ export class AdminService {
    * Read-only deployment environment & TBO ticketing mode visibility (never exposes credentials)
    */
   getSystemTicketingMode() {
+    const appEnv = getAppEnvironmentConfig();
     const tboConfig = getTboConfig();
     const statusLabels = getTboStatusLabels(tboConfig);
     return {
       nodeEnv: process.env.NODE_ENV || 'development',
+      appEnvironment: appEnv.appEnvironment,
       tboEnvironment: tboConfig.environment,
       liveTicketingEnabled: tboConfig.liveTicketingEnabled,
+      stagingDemoTicketingEnabled: tboConfig.stagingDemoTicketingEnabled,
+      stagingPostBookingEnabled: tboConfig.stagingPostBookingEnabled,
+      postBookingEnabled: tboConfig.postBookingEnabled,
       environmentLabel: statusLabels.environmentLabel,
       ticketingLabel: statusLabels.ticketingLabel,
       modeLabel: statusLabels.modeLabel,
@@ -26,7 +32,7 @@ export class AdminService {
         10,
       ),
       readOnlyNotice:
-        'Environment and ticketing mode are enforced strictly by server-side deployment configuration (TBO_ENVIRONMENT and TBO_LIVE_TICKETING_ENABLED) and cannot be modified via API or frontend.',
+        'Environment and ticketing mode are enforced strictly by server-side deployment configuration (APP_ENVIRONMENT, TBO_ENVIRONMENT, TBO_LIVE_TICKETING_ENABLED, and TBO_STAGING_DEMO_TICKETING_ENABLED) and cannot be modified via API or frontend.',
     };
   }
 

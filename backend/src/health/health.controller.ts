@@ -3,6 +3,7 @@ import { ApiTags, ApiOperation, ApiResponse } from '@nestjs/swagger';
 import { FastifyReply } from 'fastify';
 import { PrismaService } from '../database/prisma.service';
 import { getTboConfig, getTboStatusLabels } from '../integrations/tbo/tbo.config';
+import { resolveAppEnvironment } from '../config/app-environment';
 
 @ApiTags('Health & Observability')
 @Controller('health')
@@ -49,8 +50,10 @@ export class HealthController {
     const statusLabels = getTboStatusLabels(tboConfig);
     const responsePayload = {
       status: isHealthy ? 'ready' : 'degraded',
+      appEnvironment: resolveAppEnvironment(),
       tboEnvironment: tboConfig.environment,
       liveTicketingEnabled: tboConfig.liveTicketingEnabled,
+      stagingDemoTicketingEnabled: tboConfig.stagingDemoTicketingEnabled,
       environmentLabel: statusLabels.environmentLabel,
       ticketingLabel: statusLabels.ticketingLabel,
       ticketingMode: statusLabels.modeLabel,

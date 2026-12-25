@@ -28,19 +28,46 @@ function derivePaymentStatusLabel(booking: any): {
   label: string;
   tone: 'success' | 'warning' | 'danger' | 'neutral';
 } {
-  const latestPayment = booking?.payments?.[0];
-  if (latestPayment?.status === 'SUCCESS' || booking?.walletReservation?.status === 'SETTLED') {
-    return { label: 'Payment Successful', tone: 'success' };
+  const status = booking?.paymentStatus;
+  const method = booking?.payment?.method;
+  const methodSuffix =
+    method === 'PROVIDER_WALLET'
+      ? ' (Provider Wallet)'
+      : method === 'BUSINESS_WALLET'
+        ? ' (Business Wallet)'
+        : '';
+
+  if (status === 'SETTLED') {
+    return { label: `Payment Settled${methodSuffix}`, tone: 'success' };
   }
-  if (booking?.walletReservation?.status === 'PENDING') {
-    return { label: 'Wallet Reserved', tone: 'warning' };
+  if (status === 'RESERVED') {
+    return { label: `Wallet Reserved${methodSuffix}`, tone: 'warning' };
   }
-  if (latestPayment?.status === 'FAILED') {
+  if (status === 'REFUNDED') {
+    return { label: `Refunded${methodSuffix}`, tone: 'neutral' };
+  }
+  if (status === 'RELEASED') {
+    return { label: `Reservation Released${methodSuffix}`, tone: 'neutral' };
+  }
+  if (status === 'FAILED') {
     return { label: 'Payment Failed', tone: 'danger' };
   }
-  if (booking?.status === 'PAYMENT_CONFIRMED' || booking?.status === 'TICKETED') {
-    return { label: 'Payment Successful', tone: 'success' };
+
+  // Fallback for legacy/direct payment objects if paymentStatus is absent
+  const paymentObj = booking?.payment;
+  if (paymentObj?.status === 'SUCCESS' || paymentObj?.status === 'SETTLED') {
+    return { label: `Payment Settled${methodSuffix}`, tone: 'success' };
   }
+  if (paymentObj?.status === 'PENDING' && method === 'BUSINESS_WALLET') {
+    return { label: 'Wallet Reserved (Business Wallet)', tone: 'warning' };
+  }
+  if (paymentObj?.status === 'REFUNDED') {
+    return { label: `Refunded${methodSuffix}`, tone: 'neutral' };
+  }
+  if (paymentObj?.status === 'FAILED') {
+    return { label: 'Payment Failed', tone: 'danger' };
+  }
+
   return { label: 'Pending Payment', tone: 'neutral' };
 }
 
@@ -49,22 +76,23 @@ function deriveTicketStatusLabel(booking: any): {
   tone: 'success' | 'warning' | 'danger' | 'neutral';
 } {
   const s = booking?.status;
+  const ts = booking?.ticketStatus;
   if (s === 'TICKETED' && isEticketReady(booking)) {
     return { label: 'Ticketed', tone: 'success' };
   }
-  if (s === 'PENDING_VERIFICATION' || s === 'TICKETING' || s === 'PAYMENT_CONFIRMED') {
-    return { label: 'Ticket Pending', tone: 'warning' };
+  if (s === 'PENDING_VERIFICATION' || ts === 'PENDING_VERIFICATION' || s === 'TICKETING' || s === 'PAYMENT_CONFIRMED') {
+    return { label: 'Ticket Pending Verification', tone: 'warning' };
   }
-  if (s === 'BOOKED' || s === 'PROCESSING') {
-    return { label: 'Booking Pending', tone: 'warning' };
+  if (s === 'BOOKED' || ts === 'BOOKED' || s === 'PROCESSING') {
+    return { label: 'Hold Booked (Awaiting Ticket)', tone: 'warning' };
   }
-  if (s === 'CANCELLED') {
+  if (s === 'CANCELLED' || ts === 'CANCELLED') {
     return { label: 'Cancelled', tone: 'danger' };
   }
-  if (s === 'FAILED') {
+  if (s === 'FAILED' || ts === 'FAILED') {
     return { label: 'Booking Failed', tone: 'danger' };
   }
-  return { label: 'Draft', tone: 'neutral' };
+  return { label: 'Not Issued', tone: 'neutral' };
 }
 
 function badgeToneClass(tone: 'success' | 'warning' | 'danger' | 'neutral'): string {
@@ -250,9 +278,16 @@ export default function BookingConfirmationPage() {
             <div className="flex items-start gap-2.5">
               <ShieldCheck className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
               <div>
-                <div className="font-bold">Ticket Issuance In Progress / Reconciliation Queued</div>
+                <div className="font-bold">
+                  {booking.reconciliationQueued
+                    ? 'Ticket Issuance Pending · Reconciliation Queued'
+                    : 'Ticket Issuance Pending Provider Verification'}
+                </div>
                 <p className="mt-0.5 text-amber-800">
-                  We never generate a confirmed e-ticket before the airline confirms PNR and ticket numbers.
+                  We never generate a confirmed e-ticket before the airline confirms PNR and verified ticket numbers for all passengers.
+                  {booking.reconciliationQueued
+                    ? ' An automated verification job has been queued.'
+                    : ' Final ticket confirmation will be verified with the airline provider.'}{' '}
                   If you need assistance, please reference <strong>{booking.bookingReference}</strong>.
                 </p>
               </div>
@@ -301,10 +336,27 @@ export default function BookingConfirmationPage() {
                       ? booking.tickets?.find((t: any) => t.passengerId === p.id) ||
                         booking.tickets?.[idx]
                       : null;
+                    const paxSsrs = Array.isArray(booking.ssrs)
+                      ? booking.ssrs.filter((s: any) => s.passengerId === p.id)
+                      : [];
                     return (
                       <tr key={p.id || idx}>
                         <td className="py-2.5 pr-3 font-semibold text-slate-900">
-                          {p.title} {p.firstName} {p.lastName}
+                          <div>
+                            {p.title} {p.firstName} {p.lastName}
+                          </div>
+                          {paxSsrs.length > 0 && (
+                            <div className="mt-1 flex flex-wrap gap-1">
+                              {paxSsrs.map((s: any) => (
+                                <span
+                                  key={s.id || `${s.ssrType}-${s.code}`}
+                                  className="inline-block rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-700"
+                                >
+                                  {s.ssrType}: {s.description} ({formatCurrency(s.amount, currency)})
+                                </span>
+                              ))}
+                            </div>
+                          )}
                         </td>
                         <td className="py-2.5 px-3 text-xs text-slate-600">{p.type}</td>
                         <td className="py-2.5 px-3 font-mono text-xs text-slate-800">

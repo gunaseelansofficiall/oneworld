@@ -8,6 +8,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { FinancialLedgerService } from '../financial-ledger/financial-ledger.service';
 import { CreateProviderTopupInput } from '../../common/validation';
+import { assertStagingDatabaseIsolation } from '../../config/app-environment';
 
 @Injectable()
 export class ProviderWalletService {
@@ -58,6 +59,7 @@ export class ProviderWalletService {
    * Record a new provider wallet deposit / top-up
    */
   async recordTopup(dto: CreateProviderTopupInput, userId: string) {
+    await assertStagingDatabaseIsolation(this.prisma);
     const wallet = await this.getWallet();
 
     const topup = await this.prisma.providerTopup.create({
@@ -83,6 +85,7 @@ export class ProviderWalletService {
    * Atomically increments verified and unallocated funding balances and writes to immutable ledger.
    */
   async verifyTopup(topupId: string, adminUserId: string) {
+    await assertStagingDatabaseIsolation(this.prisma);
     return this.prisma.$transaction(async (tx) => {
       if (typeof (tx as any).$queryRaw === 'function') {
         await (tx as any).$queryRaw`SELECT id FROM provider_topups WHERE id = ${topupId}::uuid FOR UPDATE`;
@@ -123,13 +126,22 @@ export class ProviderWalletService {
         await (tx as any).$queryRaw`SELECT id FROM provider_wallets WHERE id = ${topup.providerWalletId}::uuid FOR UPDATE`;
       }
 
+      // Re-read provider wallet AFTER acquiring FOR UPDATE lock so balanceAfter is never stale
+      const lockedProviderWallet =
+        (await tx.providerWallet.findUnique({ where: { id: topup.providerWalletId } })) ||
+        topup.providerWallet;
+
       const amountNumber = Number(topup.amount);
       const amountDecimal = new Prisma.Decimal(amountNumber);
-      const newVerified = new Prisma.Decimal(Number(topup.providerWallet.verifiedBalance) + amountNumber);
-      const newUnallocated = new Prisma.Decimal(Number(topup.providerWallet.unallocatedBalance) + amountNumber);
+      const computedVerified = new Prisma.Decimal(
+        Math.round((Number(lockedProviderWallet.verifiedBalance) + amountNumber) * 100) / 100,
+      );
+      const computedUnallocated = new Prisma.Decimal(
+        Math.round((Number(lockedProviderWallet.unallocatedBalance) + amountNumber) * 100) / 100,
+      );
 
       // 1. Update wallet balance atomically
-      await tx.providerWallet.update({
+      const updatedWallet = await tx.providerWallet.update({
         where: { id: topup.providerWalletId },
         data:
           typeof (tx as any).$queryRaw === 'function'
@@ -138,10 +150,11 @@ export class ProviderWalletService {
                 unallocatedBalance: { increment: amountDecimal },
               }
             : {
-                verifiedBalance: newVerified,
-                unallocatedBalance: newUnallocated,
+                verifiedBalance: computedVerified,
+                unallocatedBalance: computedUnallocated,
               },
       });
+      const newVerified = updatedWallet?.verifiedBalance ?? computedVerified;
 
       // 2. Fetch or update top-up record
       const updatedTopup =
@@ -187,28 +200,55 @@ export class ProviderWalletService {
   }
 
   /**
-   * Reject a topup with reason
+   * Reject a topup with reason (transactional with row lock so it cannot race with verifyTopup)
    */
   async rejectTopup(topupId: string, adminUserId: string, reason?: string) {
-    const topup = await this.prisma.providerTopup.findUnique({
-      where: { id: topupId },
-    });
+    await assertStagingDatabaseIsolation(this.prisma);
+    return this.prisma.$transaction(async (tx) => {
+      if (typeof (tx as any).$queryRaw === 'function') {
+        await (tx as any).$queryRaw`SELECT id FROM provider_topups WHERE id = ${topupId}::uuid FOR UPDATE`;
+      }
 
-    if (!topup) {
-      throw new NotFoundException('Provider top-up record not found');
-    }
+      const topup = await tx.providerTopup.findUnique({
+        where: { id: topupId },
+      });
 
-    if (topup.status === 'VERIFIED') {
-      throw new BadRequestException('Cannot reject an already verified top-up.');
-    }
+      if (!topup) {
+        throw new NotFoundException('Provider top-up record not found');
+      }
 
-    return this.prisma.providerTopup.update({
-      where: { id: topupId },
-      data: {
-        status: 'REJECTED',
-        verifiedByUserId: adminUserId,
-        notes: reason ? `${topup.notes || ''} [Rejected: ${reason}]` : topup.notes,
-      },
+      if (topup.status === 'VERIFIED') {
+        throw new BadRequestException('Cannot reject an already verified top-up.');
+      }
+
+      if (topup.status === 'REJECTED') {
+        return topup;
+      }
+
+      const nextNotes = reason ? `${topup.notes || ''} [Rejected: ${reason}]` : topup.notes;
+      if (typeof (tx.providerTopup as any).updateMany === 'function') {
+        const transition = await (tx.providerTopup as any).updateMany({
+          where: { id: topupId, status: 'PENDING_VERIFICATION' },
+          data: {
+            status: 'REJECTED',
+            verifiedByUserId: adminUserId,
+            notes: nextNotes,
+          },
+        });
+        if (!transition || transition.count !== 1) {
+          throw new BadRequestException('This top-up is no longer pending and cannot be rejected.');
+        }
+        return (await tx.providerTopup.findUnique({ where: { id: topupId } })) || topup;
+      }
+
+      return tx.providerTopup.update({
+        where: { id: topupId },
+        data: {
+          status: 'REJECTED',
+          verifiedByUserId: adminUserId,
+          notes: nextNotes,
+        },
+      });
     });
   }
 

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import Link from 'next/link';
 import { useParams, useRouter } from 'next/navigation';
 import {
@@ -30,6 +30,10 @@ import { AirlineLogo, AirlineCarrierHeader } from '@/components/flights/airline-
 import { FlightSegmentsBreakdown } from '@/components/flights/flight-segments-breakdown';
 import { DownloadEticketButton } from '@/components/bookings/download-eticket-button';
 import { isEticketReady } from '@/lib/eticket-download';
+import {
+  getCheckoutTicketingState,
+  isTicketingDisabled503Error,
+} from '@/lib/checkout-ticketing';
 
 export default function BookingCheckoutPage() {
   const params = useParams();
@@ -43,6 +47,8 @@ export default function BookingCheckoutPage() {
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [ticketingDisabledReason, setTicketingDisabledReason] = useState<string | null>(null);
+  const submitLockRef = useRef(false);
 
   // Payment Options
   const [paymentMethod, setPaymentMethod] = useState<'ONLINE_GATEWAY' | 'BUSINESS_WALLET'>('ONLINE_GATEWAY');
@@ -112,6 +118,16 @@ export default function BookingCheckoutPage() {
   }, [bookingReference]);
 
   const handlePayAndConfirm = async () => {
+    const currentTicketingState = getCheckoutTicketingState(booking, ticketingDisabledReason);
+    if (submitLockRef.current || submitting) {
+      return;
+    }
+
+    if (currentTicketingState.disabled) {
+      setError(currentTicketingState.reason);
+      return;
+    }
+
     if (!agreeTerms) {
       setError('Please agree to the airline fare rules and cancellation terms.');
       return;
@@ -157,6 +173,7 @@ export default function BookingCheckoutPage() {
       }
     }
 
+    submitLockRef.current = true;
     setError(null);
     setSubmitting(true);
 
@@ -173,8 +190,14 @@ export default function BookingCheckoutPage() {
       window.dispatchEvent(new Event('oneworld-wallet-updated'));
       router.push(`/bookings/confirmation/${bookingReference}`);
     } catch (err: any) {
-      setError(err?.message || 'Payment processing failed. Please check your payment details.');
+      const msg =
+        err?.message || 'Payment processing failed. Please check your payment details.';
+      if (isTicketingDisabled503Error(err)) {
+        setTicketingDisabledReason(msg);
+      }
+      setError(msg);
     } finally {
+      submitLockRef.current = false;
       setSubmitting(false);
     }
   };
@@ -251,6 +274,7 @@ export default function BookingCheckoutPage() {
   const businessAccountCode =
     wallet?.businessAccount?.code || activeRecord?.businessAccount?.code || null;
   const hasInsufficientWalletFunds = paymentMethod === 'BUSINESS_WALLET' && availableBal < totalAmount;
+  const ticketingState = getCheckoutTicketingState(booking, ticketingDisabledReason);
 
   // Render Post-Payment Confirmation / E-Ticket / Invoice
   if (completedResult) {
@@ -628,7 +652,30 @@ export default function BookingCheckoutPage() {
           </Link>
         </div>
 
-        {error && (
+        {ticketingState.disabled && (
+          <div
+            role="status"
+            className="bg-amber-50 border border-amber-300 rounded-xl p-4 flex items-start space-x-3 text-amber-900 text-sm"
+          >
+            <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-semibold">Booking Confirmation Temporarily Disabled</p>
+              <p>{ticketingState.reason}</p>
+            </div>
+          </div>
+        )}
+
+        {!ticketingState.disabled && ticketingState.mode === 'STAGING_DEMO' && (
+          <div className="bg-sky-50 border border-sky-200 rounded-xl p-4 flex items-start space-x-3 text-sky-900 text-xs">
+            <ShieldCheck className="w-4 h-4 text-sky-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-semibold">Authorized Staging Demo Mode</p>
+              <p>Ticketing is enabled strictly for the designated staging demo account. Demo tickets are not valid for travel.</p>
+            </div>
+          </div>
+        )}
+
+        {error && !ticketingState.disabled && (
           <div className="bg-rose-50 border border-rose-200 rounded-xl p-4 flex items-start space-x-3 text-rose-800 text-sm">
             <AlertCircle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
             <div>
@@ -835,13 +882,24 @@ export default function BookingCheckoutPage() {
                 <Button
                   size="lg"
                   className="w-full font-bold shadow-md hover:shadow-lg"
-                  disabled={submitting || !agreeTerms || !canSettleWithWallet || hasInsufficientWalletFunds}
+                  disabled={
+                    submitting ||
+                    ticketingState.disabled ||
+                    !agreeTerms ||
+                    !canSettleWithWallet ||
+                    hasInsufficientWalletFunds
+                  }
                   onClick={handlePayAndConfirm}
                 >
                   {submitting ? (
                     <div className="flex items-center space-x-2">
                       <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
                       <span>Settling Ledger & Payment...</span>
+                    </div>
+                  ) : ticketingState.disabled ? (
+                    <div className="flex items-center justify-center space-x-2">
+                      <Lock className="w-4 h-4" />
+                      <span>Ticketing Unavailable</span>
                     </div>
                   ) : (
                     <div className="flex items-center justify-center space-x-2">
@@ -850,6 +908,12 @@ export default function BookingCheckoutPage() {
                     </div>
                   )}
                 </Button>
+
+                {ticketingState.disabled && (
+                  <p className="text-[11px] text-amber-800 text-center leading-snug">
+                    No wallet funds will be reserved or debited while ticketing is disabled.
+                  </p>
+                )}
 
                 <div className="flex items-center justify-center space-x-1.5 text-[11px] text-slate-400 text-center">
                   <Lock className="w-3.5 h-3.5" />

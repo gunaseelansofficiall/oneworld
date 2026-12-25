@@ -3,23 +3,39 @@ import {
   BadRequestException,
   ForbiddenException,
   NotFoundException,
+  ServiceUnavailableException,
   Logger,
   Optional,
+  Inject,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { TboClient } from '../../integrations/tbo/tbo.client';
+import {
+  canExecuteTicketing,
+  getTboConfig,
+  isStagingDemoTicketing,
+} from '../../integrations/tbo/tbo.config';
+import {
+  getAppEnvironmentConfig,
+  validatePreConnectionIsolation,
+  verifyDatabaseEnvironmentMarker,
+} from '../../config/app-environment';
 import { BusinessWalletService } from '../business-wallet/business-wallet.service';
 import { PaymentsService } from '../payments/payments.service';
 import { PricingService } from '../pricing/pricing.service';
+import { ParsedTboSsrCatalog, parseTboSsrResponse } from '../flights/flights.service';
 import { EticketPdfService } from './eticket-pdf.service';
+import type { PendingBookingReconciliationService } from '../../jobs/pending-booking-reconciliation.service';
 import { encryptDocumentNumber, decryptDocumentNumber } from '../../common/crypto/document-encryption';
 import {
   ValidatePassengersInput,
   CreateBookingDraftInput,
   ConfirmBookingInput,
+  validatePassengerAgeForTravelDate,
+  SSRSelectionInput,
 } from '../../common/validation';
-import { BookingStatus, PassengerType } from '../../common/types';
+import { BookingStatus, PassengerType, SSRType } from '../../common/types';
 
 function roundMoney(value: number): number {
   return Math.round((Number(value) || 0) * 100) / 100;
@@ -36,7 +52,26 @@ export class BookingsService {
     private readonly paymentsService: PaymentsService,
     private readonly pricingService: PricingService,
     private readonly eticketPdfService: EticketPdfService,
+    @Optional()
+    @Inject('BOOKING_RECONCILIATION_SERVICE')
+    private readonly reconciliationService?: Pick<
+      PendingBookingReconciliationService,
+      'enqueueBookingReconciliation'
+    >,
   ) {}
+
+  private async assertStagingIsolationIfRequired(): Promise<void> {
+    const envConfig = getAppEnvironmentConfig();
+    if (!envConfig.isStaging) {
+      return;
+    }
+    if (typeof (this.prisma as any)?.ensureDatabaseIsolation === 'function') {
+      await (this.prisma as any).ensureDatabaseIsolation();
+      return;
+    }
+    validatePreConnectionIsolation(envConfig);
+    await verifyDatabaseEnvironmentMarker(this.prisma as any, 'STAGING');
+  }
 
   /**
    * Resolve and validate persisted FlightOffer / FlightSearch / FareQuote for (traceId, resultIndex, optional returnResultIndex).
@@ -224,14 +259,49 @@ export class BookingsService {
     }
 
     // Verify offer ownership, passenger counts, and expiry if persisted
-    const { flightSearch } = await this.resolveValidatedOffers(
-      dto.traceId,
-      dto.resultIndex,
-      dto.returnResultIndex,
-      requestingUser?.businessAccountId || null,
-      requestingUser?.role === 'SUPER_ADMIN',
-    );
+    const { flightSearch, flightOffer, returnFlightOffer, fareQuote, returnFareQuote } =
+      await this.resolveValidatedOffers(
+        dto.traceId,
+        dto.resultIndex,
+        dto.returnResultIndex,
+        requestingUser?.businessAccountId || null,
+        requestingUser?.role === 'SUPER_ADMIN',
+      );
     this.assertPassengerCountsMatchSearch(flightSearch, dto.passengers);
+
+    // P3: Validate passenger DOB against actual outbound (and return) travel dates
+    const outboundTravelDate =
+      dto.departureDate ||
+      (flightSearch?.departureDate
+        ? new Date(flightSearch.departureDate).toISOString().slice(0, 10)
+        : new Date().toISOString().slice(0, 10));
+    const returnTravelDate =
+      dto.returnDate ||
+      (flightSearch?.returnDate
+        ? new Date(flightSearch.returnDate).toISOString().slice(0, 10)
+        : null);
+    this.assertPassengerAgesForTravelDates(dto.passengers, outboundTravelDate, returnTravelDate);
+
+    // P1: Server-side SSR availability & price verification (never trust client-submitted SSR prices)
+    const valObSegs =
+      ((fareQuote?.rawQuote as any)?.segments as any[]) ||
+      ((flightOffer?.rawPayload as any)?.segments as any[]) ||
+      [];
+    const valIbSegs =
+      ((returnFareQuote?.rawQuote as any)?.segments as any[]) ||
+      ((returnFlightOffer?.rawPayload as any)?.segments as any[]) ||
+      [];
+    await this.verifyAndResolveSsrSelections({
+      traceId: dto.traceId,
+      outboundResultIndex: dto.resultIndex,
+      returnResultIndex: dto.returnResultIndex || null,
+      passengers: dto.passengers,
+      ssrSelections: dto.ssrSelections || [],
+      outboundCatalog: (fareQuote?.rawQuote as any)?._ssrCatalog || null,
+      returnCatalog: (returnFareQuote?.rawQuote as any)?._ssrCatalog || null,
+      outboundSegments: valObSegs,
+      returnSegments: valIbSegs,
+    });
 
     const quoteLeg = async (
       idx: string,
@@ -328,6 +398,8 @@ export class BookingsService {
       `Creating booking draft for TraceId=${dto.traceId}, ResultIndex=${dto.resultIndex}`,
     );
 
+    await this.assertStagingIsolationIfRequired();
+
     if (!dto.traceId?.trim() || !dto.resultIndex?.trim()) {
       throw new BadRequestException('Valid flight TraceId and ResultIndex are required.');
     }
@@ -374,9 +446,9 @@ export class BookingsService {
     );
     this.assertPassengerCountsMatchSearch(flightSearch, dto.passengers);
 
-    // When live ticketing is enabled in production, require verified persisted offers/quotes
+    // When ticketing is enabled, require verified persisted offers/quotes
     if (
-      process.env.TBO_LIVE_TICKETING_ENABLED === 'true' &&
+      canExecuteTicketing(getTboConfig()) &&
       ((!flightOffer && !fareQuote) ||
         (dto.returnResultIndex && !returnFlightOffer && !returnFareQuote)) &&
       !dto.traceId.startsWith('dev-mock-')
@@ -527,6 +599,25 @@ export class BookingsService {
     const departureDateTime = new Date(`${departureDateStr}T00:00:00Z`);
     const returnDateTime = returnDateStr ? new Date(`${returnDateStr}T00:00:00Z`) : null;
 
+    // P3: Validate passenger ages against actual outbound and return travel dates
+    this.assertPassengerAgesForTravelDates(dto.passengers, departureDateStr, returnDateStr);
+
+    // P1: Server-side SSR availability & price verification (never trust client-submitted SSR prices)
+    const validatedSsrs = await this.verifyAndResolveSsrSelections({
+      traceId: dto.traceId,
+      outboundResultIndex: resolvedResultIndex,
+      returnResultIndex: resolvedReturnResultIndex,
+      passengers: dto.passengers,
+      ssrSelections: dto.ssrSelections || [],
+      outboundCatalog: rawQuote?._ssrCatalog || null,
+      returnCatalog: rawReturnQuote?._ssrCatalog || null,
+      outboundSegments: outboundLegSegs,
+      returnSegments: returnLegSegs,
+    });
+    const totalSsrAmount = roundMoney(
+      validatedSsrs.reduce((sum, s) => sum + Number(s.price || 0), 0),
+    );
+
     // Authoritative backend pricing calculation (single markup pass; 0% markup for Super Admin direct bookings)
     const normalizedPricingContext = (pricingContext || '').trim().toUpperCase();
     const waiveMarkup =
@@ -567,13 +658,36 @@ export class BookingsService {
     const totalMarkup = bothFixedMarkup
       ? roundMoney(Math.max(obPricing.markupAmount, ibPricing!.markupAmount))
       : roundMoney(obPricing.markupAmount + (ibPricing?.markupAmount || 0));
-    const totalSellingPrice = bothFixedMarkup
+    const baseSellingPrice = bothFixedMarkup
       ? roundMoney(providerBaseFare + providerTaxes + totalMarkup)
       : roundMoney(obPricing.sellingPrice + (ibPricing?.sellingPrice || 0));
+    const totalSellingPrice = roundMoney(baseSellingPrice + totalSsrAmount);
 
     const reference = `BK-${Date.now().toString(36).toUpperCase()}-${Math.floor(
       1000 + Math.random() * 9000,
     )}`;
+
+    // Preserve structured passenger metadata (infant guardian index, lead flag, encrypted PAN), GST, & SSR details
+    const bookingMeta = {
+      passengerMeta: dto.passengers.map((p, idx) => ({
+        index: idx,
+        isLead: Boolean(p.isLead),
+        associatedAdultIndex:
+          p.type === PassengerType.INFANT ? (p.associatedAdultIndex ?? null) : null,
+        panEncrypted:
+          p.pan && p.pan.trim() ? encryptDocumentNumber(p.pan.trim().toUpperCase()) : null,
+      })),
+      gstDetails: dto.gstDetails?.gstNumber
+        ? {
+            gstNumber: dto.gstDetails.gstNumber.trim().toUpperCase(),
+            companyName: dto.gstDetails.companyName.trim(),
+            companyAddress: dto.gstDetails.companyAddress?.trim() || '',
+            companyContactNumber: dto.gstDetails.companyContactNumber?.replace(/\D/g, '') || '',
+            companyEmail: dto.gstDetails.companyEmail?.trim() || '',
+          }
+        : null,
+      ssrSelections: validatedSsrs,
+    };
 
     const booking = await this.prisma.$transaction(async (tx) => {
       // 1. Create Booking with exact TBO ResultIndex & offer reference (outbound + optional return)
@@ -602,6 +716,7 @@ export class BookingsService {
           offerExpiresAt,
           contactEmail: dto.contact.email,
           contactPhone: `${dto.contact.countryCode}${dto.contact.phone}`,
+          brandingSnapshot: { _bookingMeta: bookingMeta } as any,
         },
       });
 
@@ -659,9 +774,10 @@ export class BookingsService {
       }
 
       // 3. Create Passengers & Encrypted Passenger Documents
+      const createdPassengers: any[] = [];
       for (let i = 0; i < dto.passengers.length; i++) {
         const p = dto.passengers[i];
-        const isLead = i === 0;
+        const isLead = Boolean(p.isLead) || (i === 0 && !dto.passengers.some((x) => x.isLead));
         const createdPassenger = await tx.passenger.create({
           data: {
             bookingId: newBooking.id,
@@ -677,6 +793,7 @@ export class BookingsService {
               : undefined,
           },
         });
+        createdPassengers.push(createdPassenger);
 
         if (p.passportNumber && p.passportNumber.trim() && (tx as any).passengerDocument?.create) {
           await tx.passengerDocument.create({
@@ -693,13 +810,34 @@ export class BookingsService {
         }
       }
 
-      // 4. Create Historical Price Breakdown Snapshot
+      // 3b. Persist Selected SSRs (Meals, Baggage, Seats) linked to each Passenger
+      if (validatedSsrs.length > 0 && (tx as any).bookingSSR?.create) {
+        for (const ssr of validatedSsrs) {
+          const targetPax = createdPassengers[ssr.passengerIndex];
+          if (!targetPax) continue;
+          await tx.bookingSSR.create({
+            data: {
+              bookingId: newBooking.id,
+              passengerId: targetPax.id,
+              ssrType: ssr.type as any,
+              code: ssr.code,
+              description:
+                ssr.tripIndicator === 2
+                  ? `[Return] ${ssr.description}`
+                  : ssr.description,
+              amount: roundMoney(ssr.price),
+            },
+          });
+        }
+      }
+
+      // 4. Create Historical Price Breakdown Snapshot (includes SSR ancillary charges)
       await tx.bookingPriceBreakdown.create({
         data: {
           bookingId: newBooking.id,
           providerBaseFare,
           taxes: providerTaxes,
-          providerCharges: 0,
+          providerCharges: totalSsrAmount,
           platformMarkup: totalMarkup,
           totalSellingPrice,
           currency,
@@ -783,12 +921,13 @@ export class BookingsService {
       booking.status === BookingStatus.PENDING_VERIFICATION ||
       booking.status === BookingStatus.PAYMENT_CONFIRMED ||
       booking.status === BookingStatus.PROCESSING ||
+      booking.status === BookingStatus.BOOKED ||
       booking.status === BookingStatus.TICKETING
     ) {
       this.logger.log(
         `Idempotent confirm call for ${booking.bookingReference}: already in status ${booking.status}`,
       );
-      return this.formatBookingSummary(booking, requestingUser);
+      return this.formatBookingSummaryWithProviderTx(booking, requestingUser);
     }
 
     if (booking.status === BookingStatus.CANCELLED || booking.status === BookingStatus.FAILED) {
@@ -797,27 +936,171 @@ export class BookingsService {
       );
     }
 
-    // Reject expired draft offers before debiting funds
+    // Reject expired draft offers before calling provider or debiting funds
     if (booking.offerExpiresAt && booking.offerExpiresAt < new Date()) {
       throw new BadRequestException(
         'This flight reservation offer has expired. Please perform a new flight search to lock a fresh fare.',
       );
     }
 
-    const totalAmount = Number(booking.totalSellingPrice);
-    const liveTicketingEnabled = process.env.TBO_LIVE_TICKETING_ENABLED === 'true';
+    await this.assertStagingIsolationIfRequired();
 
-    // Validate selected ResultIndex (and return ResultIndex if split RT) BEFORE taking payment if live ticketing is active
+    // 1. Validate payment method & account eligibility BEFORE checking provider ticketing or debiting funds
+    const businessAccount =
+      booking.businessAccount || booking.customer?.memberships?.[0]?.businessAccount || null;
+    if (dto.paymentMethod === 'BUSINESS_WALLET') {
+      if (businessAccount && businessAccount.type !== 'INDIVIDUAL') {
+        if (businessAccount.status && businessAccount.status !== 'ACTIVE') {
+          throw new ForbiddenException(
+            `Business account is ${businessAccount.status} and cannot confirm new bookings.`,
+          );
+        }
+      } else if (requestingUser?.role !== 'SUPER_ADMIN') {
+        throw new BadRequestException(
+          'No active Travel Agency or Corporate business account associated with this booking.',
+        );
+      }
+    } else {
+      const existingVerifiedPayment = (booking.payments || []).find(
+        (p: any) => p.status === 'SUCCESS',
+      );
+      if (!existingVerifiedPayment) {
+        throw new BadRequestException(
+          'Online payment gateway is not enabled. Only authorized Travel Agency / Corporate Business Wallet and Super Admin provider-wallet bookings are currently supported.',
+        );
+      }
+    }
+
+    const totalAmount = Number(booking.totalSellingPrice);
+    const appEnv = getAppEnvironmentConfig();
+    const tboConfig = getTboConfig();
+    if (appEnv.isStaging && tboConfig.liveTicketingEnabled) {
+      throw new ForbiddenException(
+        'TBO_LIVE_TICKETING_ENABLED must remain false in STAGING. Use TBO_STAGING_DEMO_TICKETING_ENABLED=true.',
+      );
+    }
+    const liveTicketingEnabled = canExecuteTicketing(tboConfig);
+    const isStagingDemo = appEnv.isStaging || isStagingDemoTicketing(tboConfig);
+
+    // 2. Never reserve or debit wallet funds if ticketing is disabled in the current environment
+    if (!liveTicketingEnabled) {
+      throw new ServiceUnavailableException(
+        `Provider ticketing is currently disabled in ${appEnv.appEnvironment} / ${tboConfig.environment} mode. No wallet funds were reserved or debited.`,
+      );
+    }
+
+    // Validate selected ResultIndex (and return ResultIndex if split RT) BEFORE FareQuote / wallet debit
     const selectedResultIndex = booking.tboResultIndex || booking.flightOffer?.resultIndex || null;
     const selectedReturnResultIndex =
       booking.tboReturnResultIndex || booking.returnFlightOffer?.resultIndex || null;
-    if (liveTicketingEnabled && !selectedResultIndex) {
+    if (!selectedResultIndex) {
       throw new BadRequestException(
         'Cannot execute live ticketing: booking does not have a valid provider ResultIndex.',
       );
     }
 
-    // 1. Process Payment / Wallet inside an atomic database transaction
+    // Enforce staging wallet isolation before calling FareQuote or starting DB transaction
+    if (dto.paymentMethod === 'BUSINESS_WALLET' && isStagingDemo) {
+      if (businessAccount && businessAccount.type !== 'INDIVIDUAL') {
+        if (
+          !tboConfig.demoBusinessAccountCode ||
+          businessAccount.code !== tboConfig.demoBusinessAccountCode
+        ) {
+          throw new ForbiddenException(
+            'Staging demo ticketing is restricted to the designated TBO_DEMO_BUSINESS_ACCOUNT_CODE test account. Real agency/corporate wallets are blocked in STAGING.',
+          );
+        }
+      } else if (requestingUser?.role === 'SUPER_ADMIN') {
+        throw new ForbiddenException(
+          'Super Admin direct ProviderWallet debits are blocked in STAGING demo mode. Use the designated TBO_DEMO_BUSINESS_ACCOUNT_CODE test account instead.',
+        );
+      }
+    }
+
+    // 3. Re-quote live fare for BOTH outbound and return legs BEFORE reserving or debiting any wallet funds
+    let outboundQuotedFare: any = null;
+    let returnQuotedFare: any = null;
+    try {
+      const obQuoteRes: any = await this.tboClient.fareQuote(
+        booking.tboTraceId,
+        selectedResultIndex,
+        'redacted-logs',
+        { bookingId: booking.id, bookingReference: booking.bookingReference },
+      );
+      const obData = obQuoteRes?.Response;
+      if (!obData || obData.ResponseStatus !== 1 || !obData.Results) {
+        const reason =
+          obData?.Error?.ErrorMessage ||
+          'Selected outbound flight offer expired or became unavailable at FareQuote before ticketing.';
+        throw new BadRequestException(`Outbound: ${reason}`);
+      }
+      outboundQuotedFare = obData.Results;
+
+      let ibData: any = null;
+      if (selectedReturnResultIndex) {
+        const ibQuoteRes: any = await this.tboClient.fareQuote(
+          booking.tboTraceId,
+          selectedReturnResultIndex,
+          'redacted-logs',
+          { bookingId: booking.id, bookingReference: booking.bookingReference },
+        );
+        ibData = ibQuoteRes?.Response;
+        if (!ibData || ibData.ResponseStatus !== 1 || !ibData.Results) {
+          const reason =
+            ibData?.Error?.ErrorMessage ||
+            'Selected return flight offer expired or became unavailable at FareQuote before ticketing.';
+          throw new BadRequestException(`Return: ${reason}`);
+        }
+        returnQuotedFare = ibData.Results;
+      }
+
+      // Enforce pre-ticketing price-change protection for BOTH outbound and inbound legs before touching wallets
+      const extractProviderTotal = (res: any): number => {
+        const fare = res?.Fare;
+        if (!fare) return 0;
+        const base = Number(fare.BaseFare || 0);
+        const tax = Number(fare.Tax || 0);
+        const other = Number(fare.OtherCharges || 0);
+        const itemized = Math.round((base + tax + other) * 100) / 100;
+        const published = Math.round(Number(fare.PublishedFare || 0) * 100) / 100;
+        return published > itemized + 0.01 ? published : itemized;
+      };
+      const quotedProviderTotal =
+        extractProviderTotal(outboundQuotedFare) +
+        (returnQuotedFare ? extractProviderTotal(returnQuotedFare) : 0);
+      const bookedProviderTotal =
+        Math.round((Number(booking.totalProviderFare || 0) + Number(booking.totalTax || 0)) * 100) /
+        100;
+      const outboundPriceChanged = Boolean(obData.IsPriceChanged);
+      const inboundPriceChanged = Boolean(ibData?.IsPriceChanged);
+      const priceIncreased =
+        bookedProviderTotal > 0 && quotedProviderTotal > bookedProviderTotal + 1;
+
+      if (outboundPriceChanged || inboundPriceChanged || priceIncreased) {
+        const legLabel =
+          outboundPriceChanged && inboundPriceChanged
+            ? 'outbound and return'
+            : inboundPriceChanged
+              ? 'return'
+              : outboundPriceChanged
+                ? 'outbound'
+                : 'selected';
+        const reason = `Airline fare changed on ${legLabel} flight before ticketing (previous provider total ${bookedProviderTotal}, updated ${quotedProviderTotal}). No wallet funds were charged. Please review and confirm the updated fare.`;
+        throw new BadRequestException(reason);
+      }
+    } catch (err: any) {
+      if (err instanceof BadRequestException || err instanceof ForbiddenException) {
+        throw err;
+      }
+      this.logger.error(
+        `Pre-ticketing FareQuote error for ${booking.bookingReference}: ${err?.message}. Aborting before wallet debit.`,
+      );
+      throw new ServiceUnavailableException(
+        `Unable to verify live fare with provider (${err?.message || 'FareQuote failed'}). No wallet funds were reserved or debited. Please retry.`,
+      );
+    }
+
+    // 4. Process Payment / Wallet inside an atomic database transaction (ONLY after FareQuote succeeds)
     let concurrentAlreadyConfirmed = false;
     await this.prisma.$transaction(async (tx) => {
       // In-transaction idempotency guard against simultaneous confirmation requests
@@ -839,8 +1122,6 @@ export class BookingsService {
       }
 
       if (dto.paymentMethod === 'BUSINESS_WALLET') {
-        const businessAccount =
-          booking.businessAccount || booking.customer.memberships[0]?.businessAccount;
         if (businessAccount && businessAccount.type !== 'INDIVIDUAL') {
           // Reserve balance and record double-entry ledger entries
           await this.walletService.reserveWalletBalance(
@@ -850,10 +1131,14 @@ export class BookingsService {
             totalAmount,
           );
         } else if (requestingUser?.role === 'SUPER_ADMIN') {
-          // Super Admin Direct Booking settled directly from Central Provider Wallet (0% Markup)
+          // Super Admin Direct Booking settled directly from Central Provider Wallet (0% Markup; includes SSR providerCharges)
+          const ssrProviderCharges = Number(booking.priceBreakdown?.providerCharges || 0);
           const providerFare =
-            roundMoney(Number(booking.totalProviderFare || 0) + Number(booking.totalTax || 0)) ||
-            totalAmount;
+            roundMoney(
+              Number(booking.totalProviderFare || 0) +
+                Number(booking.totalTax || 0) +
+                ssrProviderCharges,
+            ) || totalAmount;
           const markup = roundMoney(Number(booking.totalMarkup || 0));
           await (this.walletService as any)?.debitProviderWalletForDirectBooking?.(
             tx,
@@ -869,12 +1154,9 @@ export class BookingsService {
           );
         }
       } else {
-        // Individual online payment gateway is not enabled in the approved scope.
-        // Preserve already-settled historical payments only; reject unpaid individual confirmation.
         const existingVerifiedPayment = (booking.payments || []).find(
           (p: any) => p.status === 'SUCCESS',
         );
-
         if (!existingVerifiedPayment) {
           throw new BadRequestException(
             'Online payment gateway is not enabled. Only authorized Travel Agency / Corporate Business Wallet and Super Admin provider-wallet bookings are currently supported.',
@@ -907,217 +1189,156 @@ export class BookingsService {
       return this.loadFormattedBooking(booking.id, requestingUser);
     }
 
-    // 2. Provider Booking & Ticketing Execution (strictly server-side controlled)
-    if (liveTicketingEnabled && selectedResultIndex) {
-      this.logger.log(
-        `Live TBO Ticketing authorized for booking=${booking.bookingReference}, TraceId=${booking.tboTraceId}, ResultIndex=${selectedResultIndex.slice(0, 24)}${selectedReturnResultIndex ? `, ReturnResultIndex=${selectedReturnResultIndex.slice(0, 24)}` : ''}`,
-      );
+    // 5. Provider Booking & Ticketing Execution (strictly server-side controlled)
+    this.logger.log(
+      `Live TBO Ticketing authorized for booking=${booking.bookingReference}, TraceId=${booking.tboTraceId}, ResultIndex=${selectedResultIndex.slice(0, 24)}${selectedReturnResultIndex ? `, ReturnResultIndex=${selectedReturnResultIndex.slice(0, 24)}` : ''}`,
+    );
 
-      // Re-quote live fare for BOTH outbound and return legs immediately before booking/ticketing
-      let outboundQuotedFare: any = null;
-      let returnQuotedFare: any = null;
-      try {
-        const obQuoteRes: any = await this.tboClient.fareQuote(
-          booking.tboTraceId,
-          selectedResultIndex,
-          'redacted-logs',
-        );
-        const obData = obQuoteRes?.Response;
-        if (!obData || obData.ResponseStatus !== 1 || !obData.Results) {
-          const reason =
-            obData?.Error?.ErrorMessage ||
-            'Selected outbound flight offer expired or became unavailable at FareQuote before ticketing.';
-          await this.handlePreTicketingRejection(booking.id, dto.paymentMethod, `Outbound: ${reason}`);
-          throw new BadRequestException(`Outbound: ${reason}`);
-        }
-        outboundQuotedFare = obData.Results;
+    let obResult: {
+      providerData: any;
+      extracted: ReturnType<BookingsService['extractProviderTicketingResult']>;
+    } | null = null;
+    let ibResult: {
+      providerData: any;
+      extracted: ReturnType<BookingsService['extractProviderTicketingResult']>;
+    } | null = null;
 
-        if (selectedReturnResultIndex) {
-          const ibQuoteRes: any = await this.tboClient.fareQuote(
-            booking.tboTraceId,
-            selectedReturnResultIndex,
-            'redacted-logs',
-          );
-          const ibData = ibQuoteRes?.Response;
-          if (!ibData || ibData.ResponseStatus !== 1 || !ibData.Results) {
-            const reason =
-              ibData?.Error?.ErrorMessage ||
-              'Selected return flight offer expired or became unavailable at FareQuote before ticketing.';
-            await this.handlePreTicketingRejection(booking.id, dto.paymentMethod, `Return: ${reason}`);
-            throw new BadRequestException(`Return: ${reason}`);
-          }
-          returnQuotedFare = ibData.Results;
-        }
+    try {
+      const obConfirmedIdx = outboundQuotedFare?.ResultIndex || selectedResultIndex;
+      const obPassengers = this.buildTboPassengersForLeg(booking, outboundQuotedFare, 1);
+      const outboundIsLcc =
+        outboundQuotedFare?.IsLCC !== undefined
+          ? Boolean(outboundQuotedFare.IsLCC)
+          : Boolean(booking.isLcc);
+      obResult = await this.executeSingleLegTicketing({
+        traceId: booking.tboTraceId,
+        resultIndex: obConfirmedIdx,
+        isLcc: outboundIsLcc,
+        agentReferenceNo: selectedReturnResultIndex
+          ? `${booking.bookingReference}-OB`
+          : booking.bookingReference,
+        passengers: obPassengers,
+        booking,
+        leg: 'OUTBOUND',
+      });
 
-        // Enforce pre-ticketing price-change protection: never silently ticket if provider fare increased
-        const extractProviderTotal = (res: any): number => {
-          const fare = res?.Fare;
-          if (!fare) return 0;
-          const base = Number(fare.BaseFare || 0);
-          const tax = Number(fare.Tax || 0);
-          const other = Number(fare.OtherCharges || 0);
-          const itemized = Math.round((base + tax + other) * 100) / 100;
-          const published = Math.round(Number(fare.PublishedFare || 0) * 100) / 100;
-          return published > itemized + 0.01 ? published : itemized;
-        };
-        const quotedProviderTotal =
-          extractProviderTotal(outboundQuotedFare) +
-          (returnQuotedFare ? extractProviderTotal(returnQuotedFare) : 0);
-        const bookedProviderTotal =
-          Math.round((Number(booking.totalProviderFare || 0) + Number(booking.totalTax || 0)) * 100) /
-          100;
-        const providerSignalledIncrease =
-          Boolean(obData.IsPriceChanged) ||
-          (bookedProviderTotal > 0 && quotedProviderTotal > bookedProviderTotal + 1);
-
-        if (providerSignalledIncrease && quotedProviderTotal > bookedProviderTotal + 1) {
-          const reason = `Airline fare increased before ticketing (previous provider total ${bookedProviderTotal}, updated ${quotedProviderTotal}). Please review and confirm the updated fare.`;
-          await this.handlePreTicketingRejection(booking.id, dto.paymentMethod, reason);
-          throw new BadRequestException(reason);
-        }
-      } catch (err: any) {
-        if (err instanceof BadRequestException) {
-          throw err;
-        }
-        this.logger.error(
-          `Pre-ticketing FareQuote error for ${booking.bookingReference}: ${err.message}`,
-        );
-        await this.markPendingVerification(
-          booking.id,
-          BookingStatus.PAYMENT_CONFIRMED,
-          `Pre-ticketing FareQuote failed (${err.message}); held for reconciliation without issuing duplicate ticket.`,
-        );
-        return this.loadFormattedBooking(booking.id, requestingUser);
+      if (obResult.extracted.pnr) {
+        await this.prisma.booking.update({
+          where: { id: booking.id },
+          data: {
+            tboPnr: obResult.extracted.pnr,
+            tboBookingId: obResult.extracted.tboBookingId || undefined,
+          },
+        });
       }
 
-      let obResult: {
-        providerData: any;
-        extracted: ReturnType<BookingsService['extractProviderTicketingResult']>;
-      } | null = null;
-      let ibResult: {
-        providerData: any;
-        extracted: ReturnType<BookingsService['extractProviderTicketingResult']>;
-      } | null = null;
+      if (!obResult.extracted.isConfirmedTicketed) {
+        const pendingReason = obResult.extracted.isPartiallyTicketed
+          ? `Partial outbound ticket issuance detected (${obResult.extracted.ticketNumbers.length}/${(booking.passengers || []).length} passengers ticketed).`
+          : obResult.extracted.isInProgress
+            ? 'Outbound TBO TicketStatus=5 (InProgress); awaiting final airline ticket issuance.'
+            : obResult.extracted.errorMessage ||
+              'Outbound TBO Ticket response did not confirm verified ticket numbers for all passengers.';
+        throw new Error(pendingReason);
+      }
 
-      try {
-        const obConfirmedIdx = outboundQuotedFare?.ResultIndex || selectedResultIndex;
-        const obPassengers = this.buildTboPassengersForLeg(booking, outboundQuotedFare);
-        obResult = await this.executeSingleLegTicketing({
+      if (selectedReturnResultIndex) {
+        const ibConfirmedIdx = returnQuotedFare?.ResultIndex || selectedReturnResultIndex;
+        const ibPassengers = this.buildTboPassengersForLeg(booking, returnQuotedFare, 2);
+        const returnIsLcc =
+          returnQuotedFare?.IsLCC !== undefined
+            ? Boolean(returnQuotedFare.IsLCC)
+            : booking.returnIsLcc !== null && booking.returnIsLcc !== undefined
+              ? Boolean(booking.returnIsLcc)
+              : Boolean(booking.isLcc);
+
+        ibResult = await this.executeSingleLegTicketing({
           traceId: booking.tboTraceId,
-          resultIndex: obConfirmedIdx,
-          isLcc: Boolean(booking.isLcc),
-          agentReferenceNo: selectedReturnResultIndex
-            ? `${booking.bookingReference}-OB`
-            : booking.bookingReference,
-          passengers: obPassengers,
+          resultIndex: ibConfirmedIdx,
+          isLcc: returnIsLcc,
+          agentReferenceNo: `${booking.bookingReference}-IB`,
+          passengers: ibPassengers,
           booking,
-          leg: 'OUTBOUND',
+          leg: 'RETURN',
         });
 
-        if (!obResult.extracted.pnr) {
-          throw new Error(
-            obResult.extracted.errorMessage ||
-              'TBO Ticket response did not contain a confirmed outbound PNR.',
-          );
-        }
-
-        if (selectedReturnResultIndex) {
-          // Persist outbound PNR immediately so it is never lost if return leg fails or times out
+        if (ibResult.extracted.pnr) {
           await this.prisma.booking.update({
             where: { id: booking.id },
             data: {
-              tboPnr: obResult.extracted.pnr,
-              tboBookingId: obResult.extracted.tboBookingId || undefined,
+              tboReturnPnr: ibResult.extracted.pnr,
+              tboReturnBookingId: ibResult.extracted.tboBookingId || undefined,
             },
           });
-
-          const ibConfirmedIdx = returnQuotedFare?.ResultIndex || selectedReturnResultIndex;
-          const ibPassengers = this.buildTboPassengersForLeg(booking, returnQuotedFare);
-          const returnIsLcc =
-            booking.returnIsLcc !== null && booking.returnIsLcc !== undefined
-              ? Boolean(booking.returnIsLcc)
-              : Boolean(returnQuotedFare?.IsLCC ?? booking.isLcc);
-
-          ibResult = await this.executeSingleLegTicketing({
-            traceId: booking.tboTraceId,
-            resultIndex: ibConfirmedIdx,
-            isLcc: returnIsLcc,
-            agentReferenceNo: `${booking.bookingReference}-IB`,
-            passengers: ibPassengers,
-            booking,
-            leg: 'RETURN',
-          });
-
-          if (!ibResult.extracted.pnr) {
-            throw new Error(
-              ibResult.extracted.errorMessage ||
-                'TBO Ticket response did not contain a confirmed return PNR.',
-            );
-          }
         }
 
-        await this.finalizeTicketedBooking(
-          booking,
-          obResult.extracted,
-          selectedReturnResultIndex
-            ? { outbound: obResult.providerData, return: ibResult?.providerData }
-            : obResult.providerData,
-          dto.paymentMethod,
-          ibResult?.extracted,
-        );
-      } catch (err: any) {
-        this.logger.error(
-          `Provider ticketing error for ${booking.bookingReference}: ${err.message}. Calling GetBookingDetails reconciliation without retrying Ticket.`,
-        );
-        // Reconcile via GetBookingDetails without blindly retrying ticket issuance
-        try {
-          // Reload latest persisted hold PNR / BookingId (saved right after tboClient.book)
-          const freshBooking = await this.prisma.booking.findUnique({
-            where: { id: booking.id },
-            select: {
-              tboPnr: true,
-              tboBookingId: true,
-              tboReturnPnr: true,
-              tboReturnBookingId: true,
-            },
-          });
-          const isSplitReturnFailure = Boolean(selectedReturnResultIndex && obResult?.extracted?.pnr);
-          const targetPnr = isSplitReturnFailure
-            ? freshBooking?.tboReturnPnr || booking.tboReturnPnr || undefined
-            : freshBooking?.tboPnr || booking.tboPnr || undefined;
-          const targetBookingId = isSplitReturnFailure
-            ? freshBooking?.tboReturnBookingId || booking.tboReturnBookingId || undefined
-            : freshBooking?.tboBookingId || booking.tboBookingId || undefined;
+        if (!ibResult.extracted.isConfirmedTicketed) {
+          const pendingReason = ibResult.extracted.isPartiallyTicketed
+            ? `Partial return ticket issuance detected (${ibResult.extracted.ticketNumbers.length}/${(booking.passengers || []).length} passengers ticketed).`
+            : ibResult.extracted.isInProgress
+              ? 'Return TBO TicketStatus=5 (InProgress); awaiting final airline ticket issuance.'
+              : ibResult.extracted.errorMessage ||
+                'Return TBO Ticket response did not confirm verified ticket numbers for all passengers.';
+          throw new Error(pendingReason);
+        }
+      }
 
-          if (targetPnr || targetBookingId) {
-            const detailRes = await this.tboClient.getBookingDetails({
-              traceId: booking.tboTraceId,
-              pnr: targetPnr,
-              bookingId: targetBookingId,
-            });
-            const reconciled = this.extractProviderTicketingResult(detailRes, booking);
-            if (!selectedReturnResultIndex && reconciled.pnr && reconciled.isConfirmedTicketed) {
-              await this.finalizeTicketedBooking(booking, reconciled, detailRes, dto.paymentMethod);
-            } else if (
-              isSplitReturnFailure &&
-              obResult?.extracted?.pnr &&
-              reconciled.pnr &&
-              reconciled.isConfirmedTicketed
-            ) {
-              await this.finalizeTicketedBooking(
-                booking,
-                obResult.extracted,
-                { outbound: obResult.providerData, return: detailRes },
-                dto.paymentMethod,
-                reconciled,
-              );
-            } else {
-              await this.markPendingVerification(
-                booking.id,
-                BookingStatus.PAYMENT_CONFIRMED,
-                `Provider ticketing uncertain (${err.message}); awaiting automated/admin reconciliation.`,
-              );
-            }
+      await this.finalizeTicketedBooking(
+        booking,
+        obResult.extracted,
+        selectedReturnResultIndex
+          ? { outbound: obResult.providerData, return: ibResult?.providerData }
+          : obResult.providerData,
+        dto.paymentMethod,
+        ibResult?.extracted,
+      );
+    } catch (err: any) {
+      this.logger.error(
+        `Provider ticketing incomplete/error for ${booking.bookingReference}: ${err.message}. Calling GetBookingDetails verification without retrying Ticket.`,
+      );
+      // Verify via GetBookingDetails without blindly retrying Book or Ticket issuance
+      try {
+        const freshBooking = await this.prisma.booking.findUnique({
+          where: { id: booking.id },
+          select: {
+            tboPnr: true,
+            tboBookingId: true,
+            tboReturnPnr: true,
+            tboReturnBookingId: true,
+          },
+        });
+        const isSplitReturnFailure = Boolean(
+          selectedReturnResultIndex && obResult?.extracted?.isConfirmedTicketed,
+        );
+        const targetPnr = isSplitReturnFailure
+          ? freshBooking?.tboReturnPnr || booking.tboReturnPnr || undefined
+          : freshBooking?.tboPnr || booking.tboPnr || undefined;
+        const targetBookingId = isSplitReturnFailure
+          ? freshBooking?.tboReturnBookingId || booking.tboReturnBookingId || undefined
+          : freshBooking?.tboBookingId || booking.tboBookingId || undefined;
+
+        if (targetPnr || targetBookingId) {
+          const detailRes = await this.tboClient.getBookingDetails({
+            traceId: booking.tboTraceId,
+            pnr: targetPnr,
+            bookingId: targetBookingId,
+          });
+          const reconciled = this.extractProviderTicketingResult(detailRes, booking);
+          if (!selectedReturnResultIndex && reconciled.pnr && reconciled.isConfirmedTicketed) {
+            await this.finalizeTicketedBooking(booking, reconciled, detailRes, dto.paymentMethod);
+          } else if (
+            isSplitReturnFailure &&
+            obResult?.extracted?.isConfirmedTicketed &&
+            reconciled.pnr &&
+            reconciled.isConfirmedTicketed
+          ) {
+            await this.finalizeTicketedBooking(
+              booking,
+              obResult.extracted,
+              { outbound: obResult.providerData, return: detailRes },
+              dto.paymentMethod,
+              reconciled,
+            );
           } else {
             await this.markPendingVerification(
               booking.id,
@@ -1125,31 +1346,285 @@ export class BookingsService {
               `Provider ticketing uncertain (${err.message}); awaiting automated/admin reconciliation.`,
             );
           }
-        } catch (reconcileErr: any) {
+        } else {
           await this.markPendingVerification(
             booking.id,
             BookingStatus.PAYMENT_CONFIRMED,
-            `Provider ticketing timeout & reconciliation unavailable (${reconcileErr?.message || err.message}); held safely in PENDING_VERIFICATION.`,
+            `Provider ticketing uncertain (${err.message}); awaiting automated/admin reconciliation.`,
           );
         }
+      } catch (reconcileErr: any) {
+        await this.markPendingVerification(
+          booking.id,
+          BookingStatus.PAYMENT_CONFIRMED,
+          `Provider ticketing timeout & reconciliation unavailable (${reconcileErr?.message || err.message}); held safely in PENDING_VERIFICATION.`,
+        );
       }
-    } else {
-      // Default Staging Certification Mode: Do not issue unapproved live tickets
-      this.logger.log(
-        `Staging Certification Mode: Payment verified for ${booking.bookingReference}. Ticket issuance held in PENDING_VERIFICATION without live TBO execution.`,
-      );
-
-      await this.markPendingVerification(
-        booking.id,
-        BookingStatus.PAYMENT_CONFIRMED,
-        'Payment confirmed & double-entry ledger balanced. Provider ticket held in Staging Certification mode.',
-      );
     }
 
     return this.loadFormattedBooking(booking.id, requestingUser);
   }
 
-  private buildTboPassengersForLeg(booking: any, quotedFare: any) {
+  private assertPassengerAgesForTravelDates(
+    passengers: Array<{ type: PassengerType; dateOfBirth: string; firstName: string; lastName: string }>,
+    outboundDateStr: string,
+    returnDateStr?: string | null,
+  ) {
+    for (const pax of passengers) {
+      const obCheck = validatePassengerAgeForTravelDate(pax.type, pax.dateOfBirth, outboundDateStr);
+      if (!obCheck.valid) {
+        throw new BadRequestException(
+          `Passenger ${pax.firstName} ${pax.lastName}: ${obCheck.reason}`,
+        );
+      }
+      if (returnDateStr) {
+        const ibCheck = validatePassengerAgeForTravelDate(pax.type, pax.dateOfBirth, returnDateStr);
+        if (!ibCheck.valid) {
+          throw new BadRequestException(
+            `Passenger ${pax.firstName} ${pax.lastName} (Return ${returnDateStr}): ${ibCheck.reason}`,
+          );
+        }
+      }
+    }
+  }
+
+  private async verifyAndResolveSsrSelections(params: {
+    traceId: string;
+    outboundResultIndex: string;
+    returnResultIndex?: string | null;
+    passengers: Array<{ type: PassengerType; firstName: string; lastName: string }>;
+    ssrSelections: SSRSelectionInput[];
+    outboundCatalog?: ParsedTboSsrCatalog | null;
+    returnCatalog?: ParsedTboSsrCatalog | null;
+    outboundSegments?: any[];
+    returnSegments?: any[];
+  }): Promise<SSRSelectionInput[]> {
+    const {
+      traceId,
+      outboundResultIndex,
+      returnResultIndex,
+      passengers,
+      ssrSelections,
+      outboundSegments = [],
+      returnSegments = [],
+    } = params;
+    if (!Array.isArray(ssrSelections) || ssrSelections.length === 0) {
+      return [];
+    }
+
+    const seenPaxTypePerLeg = new Set<string>();
+    const seenSeatPerLeg = new Set<string>();
+
+    // Structural, segment-bound & passenger-eligibility checks before any provider lookup
+    for (const ssr of ssrSelections) {
+      if (ssr.passengerIndex < 0 || ssr.passengerIndex >= passengers.length) {
+        throw new BadRequestException(
+          `Invalid SSR selection: passengerIndex ${ssr.passengerIndex} is out of bounds.`,
+        );
+      }
+      const pax = passengers[ssr.passengerIndex];
+      if (
+        pax.type === PassengerType.INFANT &&
+        (ssr.type === SSRType.SEAT || ssr.type === SSRType.BAGGAGE)
+      ) {
+        throw new BadRequestException(
+          `Invalid SSR selection: Infants (${pax.firstName} ${pax.lastName}) cannot be assigned ${ssr.type} SSRs.`,
+        );
+      }
+      const tripInd = Number(ssr.tripIndicator || 1);
+      if (tripInd === 2 && !returnResultIndex) {
+        throw new BadRequestException(
+          'Invalid SSR selection: Return-leg SSR selected for a one-way or non-split booking.',
+        );
+      }
+      const segIdx = ssr.segmentIndex ?? 0;
+      if (!Number.isInteger(segIdx) || segIdx < 0) {
+        throw new BadRequestException(
+          `Invalid SSR selection: segmentIndex ${ssr.segmentIndex} must be a non-negative integer.`,
+        );
+      }
+      const legSegments = tripInd === 2 ? returnSegments : outboundSegments;
+      if (legSegments.length > 0) {
+        if (segIdx >= legSegments.length) {
+          throw new BadRequestException(
+            `Invalid SSR selection: segmentIndex ${segIdx} is out of bounds for leg ${tripInd} (${legSegments.length} segment(s)).`,
+          );
+        }
+        const targetSeg = legSegments[segIdx];
+        if (targetSeg?.tripIndicator !== undefined && Number(targetSeg.tripIndicator) !== tripInd) {
+          throw new BadRequestException(
+            `Invalid SSR selection: segment ${segIdx} does not belong to leg ${tripInd}.`,
+          );
+        }
+        const segOrigin = targetSeg?.originAirport?.trim().toUpperCase();
+        const segDest = targetSeg?.destinationAirport?.trim().toUpperCase();
+        if (ssr.origin && segOrigin && ssr.origin.trim().toUpperCase() !== segOrigin) {
+          throw new BadRequestException(
+            `Invalid SSR selection: origin ${ssr.origin} does not match segment ${segIdx} origin ${segOrigin}.`,
+          );
+        }
+        if (ssr.destination && segDest && ssr.destination.trim().toUpperCase() !== segDest) {
+          throw new BadRequestException(
+            `Invalid SSR selection: destination ${ssr.destination} does not match segment ${segIdx} destination ${segDest}.`,
+          );
+        }
+      }
+      if (!ssr.code?.trim() || Number(ssr.price) < 0 || !Number.isFinite(Number(ssr.price))) {
+        throw new BadRequestException(
+          `Invalid SSR selection code or price for passenger ${pax.firstName} ${pax.lastName}.`,
+        );
+      }
+
+      const paxTypeKey = `${tripInd}:${segIdx}:${ssr.passengerIndex}:${ssr.type}`;
+      if (seenPaxTypePerLeg.has(paxTypeKey)) {
+        throw new BadRequestException(
+          `Duplicate ${ssr.type} SSR selection for passenger ${pax.firstName} ${pax.lastName} on leg ${tripInd} segment ${segIdx}.`,
+        );
+      }
+      seenPaxTypePerLeg.add(paxTypeKey);
+
+      if (ssr.type === SSRType.SEAT) {
+        const seatKey = `${tripInd}:${segIdx}:${ssr.code.trim().toUpperCase()}`;
+        if (seenSeatPerLeg.has(seatKey)) {
+          throw new BadRequestException(
+            `Seat ${ssr.code} cannot be assigned to multiple passengers on the same flight segment.`,
+          );
+        }
+        seenSeatPerLeg.add(seatKey);
+      }
+    }
+
+    const loadLegCatalog = async (tripInd: number): Promise<ParsedTboSsrCatalog> => {
+      const cached = tripInd === 2 ? params.returnCatalog : params.outboundCatalog;
+      if (cached && cached.hasAncillaries) {
+        return cached;
+      }
+      const legResultIndex = tripInd === 2 ? returnResultIndex : outboundResultIndex;
+      if (!legResultIndex || typeof (this.tboClient as any)?.ssr !== 'function') {
+        throw new BadRequestException(
+          `Unable to verify ${tripInd === 2 ? 'return' : 'outbound'} SSR availability with provider.`,
+        );
+      }
+      const ssrResponse = await this.tboClient.ssr(traceId, legResultIndex, 'redacted-logs');
+      const parsed = parseTboSsrResponse(ssrResponse);
+      if (!parsed.hasAncillaries) {
+        throw new BadRequestException(
+          `No ${tripInd === 2 ? 'return' : 'outbound'} SSR ancillaries are available for the selected flight.`,
+        );
+      }
+      return parsed;
+    };
+
+    const catalogCache = new Map<number, ParsedTboSsrCatalog>();
+    const resolvedSelections: SSRSelectionInput[] = [];
+
+    for (const ssr of ssrSelections) {
+      const tripInd = Number(ssr.tripIndicator || 1);
+      const segIdx = ssr.segmentIndex ?? 0;
+      const legSegments = tripInd === 2 ? returnSegments : outboundSegments;
+      const targetSeg = legSegments[segIdx] || null;
+      const segOrigin = targetSeg?.originAirport?.trim().toUpperCase() || null;
+      const segDest = targetSeg?.destinationAirport?.trim().toUpperCase() || null;
+
+      if (!catalogCache.has(tripInd)) {
+        catalogCache.set(tripInd, await loadLegCatalog(tripInd));
+      }
+      const catalog = catalogCache.get(tripInd)!;
+      const codeUpper = ssr.code.trim().toUpperCase();
+
+      const matchesSegment = (item: any) => {
+        if (!segOrigin || !segDest || !item?.origin || !item?.destination) return true;
+        return (
+          item.origin.trim().toUpperCase() === segOrigin &&
+          item.destination.trim().toUpperCase() === segDest
+        );
+      };
+
+      let matched: any = null;
+      if (ssr.type === SSRType.MEAL) {
+        matched =
+          catalog.meals.find((m) => m.code.trim().toUpperCase() === codeUpper && matchesSegment(m)) ||
+          (legSegments.length <= 1 ? catalog.meals.find((m) => m.code.trim().toUpperCase() === codeUpper) : null);
+      } else if (ssr.type === SSRType.BAGGAGE) {
+        matched =
+          catalog.baggage.find((b) => b.code.trim().toUpperCase() === codeUpper && matchesSegment(b)) ||
+          (legSegments.length <= 1 ? catalog.baggage.find((b) => b.code.trim().toUpperCase() === codeUpper) : null);
+      } else if (ssr.type === SSRType.SEAT) {
+        matched =
+          catalog.seats.find(
+            (s) =>
+              s.code.trim().toUpperCase() === codeUpper &&
+              (s.availablityType === undefined || Number(s.availablityType) === 1) &&
+              matchesSegment(s),
+          ) ||
+          (legSegments.length <= 1
+            ? catalog.seats.find(
+                (s) =>
+                  s.code.trim().toUpperCase() === codeUpper &&
+                  (s.availablityType === undefined || Number(s.availablityType) === 1),
+              )
+            : null);
+      }
+
+      if (!matched) {
+        throw new BadRequestException(
+          `Selected ${ssr.type} SSR (${ssr.code}) is unavailable or invalid for leg ${tripInd} segment ${segIdx}.`,
+        );
+      }
+
+      if (
+        ssr.origin &&
+        matched.origin &&
+        ssr.origin.trim().toUpperCase() !== matched.origin.trim().toUpperCase()
+      ) {
+        throw new BadRequestException(
+          `Selected ${ssr.type} SSR (${ssr.code}) origin ${ssr.origin} does not match flight segment ${matched.origin}.`,
+        );
+      }
+      if (
+        ssr.destination &&
+        matched.destination &&
+        ssr.destination.trim().toUpperCase() !== matched.destination.trim().toUpperCase()
+      ) {
+        throw new BadRequestException(
+          `Selected ${ssr.type} SSR (${ssr.code}) destination ${ssr.destination} does not match flight segment ${matched.destination}.`,
+        );
+      }
+
+      const trustedPrice = roundMoney(Number(matched.price || 0));
+      const clientPrice = roundMoney(Number(ssr.price));
+      if (Math.abs(clientPrice - trustedPrice) > 0.01) {
+        throw new BadRequestException(
+          `SSR price mismatch for ${ssr.type} (${ssr.code}): submitted ${clientPrice}, provider price is ${trustedPrice}.`,
+        );
+      }
+
+      resolvedSelections.push({
+        passengerIndex: ssr.passengerIndex,
+        segmentIndex: ssr.segmentIndex ?? 0,
+        tripIndicator: tripInd,
+        type: ssr.type,
+        code: matched.code,
+        description: matched.description || ssr.description,
+        price: trustedPrice,
+        currency: matched.currency || ssr.currency || 'INR',
+        origin: matched.origin || ssr.origin,
+        destination: matched.destination || ssr.destination,
+        weight: matched.weight ?? ssr.weight,
+        wayType: matched.wayType ?? ssr.wayType,
+        airlineCode: matched.airlineCode || ssr.airlineCode,
+        flightNumber: matched.flightNumber || ssr.flightNumber,
+        rowNo: matched.rowNo ?? ssr.rowNo,
+        seatNo: matched.seatNo ?? ssr.seatNo,
+        seatType: matched.seatType ?? ssr.seatType,
+        seatWayType: matched.seatWayType ?? ssr.seatWayType,
+      });
+    }
+
+    return resolvedSelections;
+  }
+
+  buildTboPassengersForLeg(booking: any, quotedFare: any, tripIndicator: 1 | 2 = 1) {
     const fareBreakdownByPaxType = new Map<number, any>();
     for (const fb of quotedFare?.FareBreakdown || []) {
       if (fb?.PassengerType) {
@@ -1157,7 +1632,50 @@ export class BookingsService {
       }
     }
 
-    return (booking.passengers || []).map((p: any, idx: number) => {
+    const bookingMeta = (booking.brandingSnapshot as any)?._bookingMeta || null;
+    const passengerMetaList: any[] = Array.isArray(bookingMeta?.passengerMeta)
+      ? bookingMeta.passengerMeta
+      : [];
+    const ssrSelections: SSRSelectionInput[] = Array.isArray(bookingMeta?.ssrSelections)
+      ? bookingMeta.ssrSelections
+      : [];
+
+    // Resolve company GST strictly from booking GST override or B2B BusinessAccount (never passenger identity)
+    const ba = booking.businessAccount;
+    const resolvedGstDetails =
+      bookingMeta?.gstDetails?.gstNumber
+        ? bookingMeta.gstDetails
+        : ba && ba.type !== 'INDIVIDUAL' && ba.gstNumber
+          ? {
+              gstNumber: ba.gstNumber,
+              companyName: ba.legalName || ba.name,
+              companyAddress: ba.registeredAddress || ba.address || '',
+              companyContactNumber: ba.contactPhone || '',
+              companyEmail: ba.contactEmail || '',
+            }
+          : undefined;
+
+    const passengers: any[] = booking.passengers || [];
+    const decryptedPans: Array<string | undefined> = passengers.map((_: any, idx: number) => {
+      const enc = passengerMetaList[idx]?.panEncrypted;
+      if (!enc) return undefined;
+      try {
+        return decryptDocumentNumber(enc);
+      } catch {
+        return undefined;
+      }
+    });
+
+    // Identify lead adult index
+    let leadAdultIdx = passengers.findIndex(
+      (p: any, idx: number) => p.type === PassengerType.ADULT && passengerMetaList[idx]?.isLead,
+    );
+    if (leadAdultIdx === -1) {
+      leadAdultIdx = passengers.findIndex((p: any) => p.type === PassengerType.ADULT);
+    }
+    if (leadAdultIdx === -1) leadAdultIdx = 0;
+
+    return passengers.map((p: any, idx: number) => {
       const paxType = (
         p.type === PassengerType.ADULT ? 1 : p.type === PassengerType.CHILD ? 2 : 3
       ) as 1 | 2 | 3;
@@ -1165,10 +1683,10 @@ export class BookingsService {
       const paxCount = Math.max(1, Number(fb?.PassengerCount || 1));
       const perPaxBase = fb
         ? roundMoney(Number(fb.BaseFare || 0) / paxCount)
-        : roundMoney(Number(booking.totalProviderFare) / Math.max(1, booking.passengers.length));
+        : roundMoney(Number(booking.totalProviderFare) / Math.max(1, passengers.length));
       const perPaxTax = fb
         ? roundMoney(Number(fb.Tax || 0) / paxCount)
-        : roundMoney(Number(booking.totalTax) / Math.max(1, booking.passengers.length));
+        : roundMoney(Number(booking.totalTax) / Math.max(1, passengers.length));
 
       let passportNo = '';
       if (p.document?.documentNumberEncrypted) {
@@ -1178,6 +1696,84 @@ export class BookingsService {
           passportNo = '';
         }
       }
+
+      // P2: Map Infant-to-Adult GuardianDetails for both OB and IB legs
+      let guardianDetails:
+        | { Title: string; FirstName: string; LastName: string; PAN?: string }
+        | undefined;
+      if (paxType === 3) {
+        const metaAssocIdx = passengerMetaList[idx]?.associatedAdultIndex;
+        let adultIdx =
+          typeof metaAssocIdx === 'number' && passengers[metaAssocIdx]?.type === PassengerType.ADULT
+            ? metaAssocIdx
+            : passengers.findIndex((x: any) => x.type === PassengerType.ADULT);
+        if (adultIdx >= 0 && passengers[adultIdx]) {
+          const guardian = passengers[adultIdx];
+          guardianDetails = {
+            Title: guardian.title,
+            FirstName: guardian.firstName,
+            LastName: guardian.lastName,
+            ...(decryptedPans[adultIdx] ? { PAN: decryptedPans[adultIdx] } : {}),
+          };
+        }
+      }
+
+      // P1: Map leg-specific & passenger-specific SSRs into TBO Baggage / MealDynamic / SeatDynamic arrays
+      const legPaxSsrs = ssrSelections.filter(
+        (s) => s.passengerIndex === idx && Number(s.tripIndicator || 1) === tripIndicator,
+      );
+      const baggage =
+        paxType !== 3
+          ? legPaxSsrs
+              .filter((s) => s.type === SSRType.BAGGAGE)
+              .map((s) => ({
+                AirlineCode: s.airlineCode,
+                FlightNumber: s.flightNumber,
+                WayType: s.wayType ?? tripIndicator,
+                Code: s.code,
+                Description: s.description,
+                Weight: s.weight ?? 0,
+                Currency: s.currency || booking.currency || 'INR',
+                Price: roundMoney(s.price),
+                Origin: s.origin || (tripIndicator === 2 ? booking.destination : booking.origin),
+                Destination: s.destination || (tripIndicator === 2 ? booking.origin : booking.destination),
+              }))
+          : undefined;
+      const mealDynamic = legPaxSsrs
+        .filter((s) => s.type === SSRType.MEAL)
+        .map((s) => ({
+          AirlineCode: s.airlineCode,
+          FlightNumber: s.flightNumber,
+          WayType: s.wayType ?? tripIndicator,
+          Code: s.code,
+          AirlineDescription: s.description,
+          Quantity: 1,
+          Currency: s.currency || booking.currency || 'INR',
+          Price: roundMoney(s.price),
+          Origin: s.origin || (tripIndicator === 2 ? booking.destination : booking.origin),
+          Destination: s.destination || (tripIndicator === 2 ? booking.origin : booking.destination),
+        }));
+      const seatDynamic =
+        paxType !== 3
+          ? legPaxSsrs
+              .filter((s) => s.type === SSRType.SEAT)
+              .map((s) => ({
+                AirlineCode: s.airlineCode,
+                FlightNumber: s.flightNumber,
+                Origin: s.origin || (tripIndicator === 2 ? booking.destination : booking.origin),
+                Destination: s.destination || (tripIndicator === 2 ? booking.origin : booking.destination),
+                AvailablityType: 1,
+                Code: s.code,
+                RowNo: s.rowNo,
+                SeatNo: s.seatNo,
+                SeatType: s.seatType ?? 1,
+                SeatWayType: s.seatWayType ?? tripIndicator,
+                Currency: s.currency || booking.currency || 'INR',
+                Price: roundMoney(s.price),
+              }))
+          : undefined;
+
+      const isLeadPax = idx === leadAdultIdx;
 
       return {
         paxType,
@@ -1190,6 +1786,12 @@ export class BookingsService {
         passportExpiry: p.document?.expiryDate
           ? `${p.document.expiryDate.toISOString().split('T')[0]}T00:00:00`
           : '',
+        ...(decryptedPans[idx] ? { pan: decryptedPans[idx] } : {}),
+        ...(guardianDetails ? { guardianDetails } : {}),
+        ...(isLeadPax && resolvedGstDetails ? { gstDetails: resolvedGstDetails } : {}),
+        ...(baggage && baggage.length > 0 ? { baggage } : {}),
+        ...(mealDynamic && mealDynamic.length > 0 ? { mealDynamic } : {}),
+        ...(seatDynamic && seatDynamic.length > 0 ? { seatDynamic } : {}),
         addressLine1: booking.customer?.addressLine1 || 'OneWorld Travel Plaza',
         city: booking.customer?.city || 'New Delhi',
         countryCode: 'IN',
@@ -1197,11 +1799,12 @@ export class BookingsService {
         nationality: p.document?.issueCountry || 'IN',
         contactNo: booking.contactPhone || p.contactNumber || booking.customer?.phone,
         email: booking.contactEmail || p.email,
-        isLeadPax: idx === 0,
+        isLeadPax,
         fare: {
           currency: booking.currency || 'INR',
           baseFare: perPaxBase,
           tax: perPaxTax,
+          otherCharges: fb ? roundMoney(Number(fb.OtherCharges || 0) / paxCount) : 0,
           yqTax: fb ? roundMoney(Number(fb.YQTax || 0) / paxCount) : 0,
           additionalTxnFeePub: fb
             ? roundMoney(Number(fb.AdditionalTxnFeePub || 0) / paxCount)
@@ -1232,6 +1835,8 @@ export class BookingsService {
         {
           traceId: params.traceId,
           resultIndex: params.resultIndex,
+          internalBookingId: params.booking.id,
+          bookingReference: params.booking.bookingReference,
           isLcc: true,
           agentReferenceNo: params.agentReferenceNo,
           passengers: params.passengers,
@@ -1243,6 +1848,8 @@ export class BookingsService {
         {
           traceId: params.traceId,
           resultIndex: params.resultIndex,
+          internalBookingId: params.booking.id,
+          bookingReference: params.booking.bookingReference,
           isLcc: false,
           passengers: params.passengers,
         },
@@ -1260,19 +1867,37 @@ export class BookingsService {
         );
       }
 
-      // Persist Non-LCC hold PNR/BookingId immediately before calling Ticket so timeouts can reconcile via GetBookingDetails
-      await this.prisma.booking.update({
-        where: { id: params.booking.id },
-        data:
-          params.leg === 'RETURN'
-            ? { tboReturnPnr: holdPnr, tboReturnBookingId: holdBookingId }
-            : { tboPnr: holdPnr, tboBookingId: holdBookingId },
+      // Persist Non-LCC hold PNR/BookingId and BOOKED state immediately before calling Ticket
+      await this.prisma.$transaction(async (tx) => {
+        await tx.booking.update({
+          where: { id: params.booking.id },
+          data:
+            params.leg === 'RETURN'
+              ? { tboReturnPnr: holdPnr, tboReturnBookingId: holdBookingId }
+              : {
+                  tboPnr: holdPnr,
+                  tboBookingId: holdBookingId,
+                  status: BookingStatus.BOOKED,
+                },
+        });
+        if (params.leg !== 'RETURN' && (tx as any).bookingStatusHistory?.create) {
+          await tx.bookingStatusHistory.create({
+            data: {
+              bookingId: params.booking.id,
+              fromStatus: BookingStatus.PAYMENT_CONFIRMED,
+              toStatus: BookingStatus.BOOKED,
+              reason: `Non-LCC hold PNR created (${holdPnr}); proceeding to Ticket issuance.`,
+            },
+          });
+        }
       });
 
       providerData = await this.tboClient.ticket(
         {
           traceId: params.traceId,
           resultIndex: params.resultIndex,
+          internalBookingId: params.booking.id,
+          bookingReference: params.booking.bookingReference,
           isLcc: false,
           pnr: holdPnr,
           bookingId: holdBookingId,
@@ -1327,7 +1952,22 @@ export class BookingsService {
     bookingId: string,
     fromStatus: BookingStatus,
     reason: string,
-  ) {
+  ): Promise<boolean> {
+    let queued = false;
+    try {
+      const job = await this.reconciliationService?.enqueueBookingReconciliation?.(bookingId);
+      queued = Boolean(job);
+    } catch (err: any) {
+      this.logger.warn(
+        `Unable to enqueue BullMQ reconciliation job for booking ${bookingId}: ${err?.message}`,
+      );
+      queued = false;
+    }
+
+    const reasonWithQueueTag = queued
+      ? `[RECONCILIATION_QUEUED] ${reason}`.slice(0, 250)
+      : reason.slice(0, 250);
+
     await this.prisma.$transaction(async (tx) => {
       await tx.booking.update({
         where: { id: bookingId },
@@ -1339,13 +1979,23 @@ export class BookingsService {
           bookingId,
           fromStatus,
           toStatus: BookingStatus.PENDING_VERIFICATION,
-          reason: reason.slice(0, 250),
+          reason: reasonWithQueueTag,
         },
       });
     });
+
+    return queued;
   }
 
-  private extractProviderTicketingResult(
+  /**
+   * Strictly interpret TBO Ticket / GetBookingDetails responses per TBO official status codes:
+   * - TicketStatus 1 = Successful (Issued)
+   * - TicketStatus 5 = InProgress (NOT ticketed; must stay PENDING_VERIFICATION)
+   * - TicketStatus 6 = TicketAlreadyCreated (verified only when real ticket numbers exist)
+   * - Absent Error object or PNR alone NEVER proves ticket issuance.
+   * - Every passenger must have a real, non-empty provider TicketNumber.
+   */
+  extractProviderTicketingResult(
     providerData: any,
     booking: any,
     fallbackPnr?: string,
@@ -1355,6 +2005,9 @@ export class BookingsService {
     tboBookingId: string | null;
     ticketNumbers: string[];
     providerTicketIds: string[];
+    ticketStatus: number | null;
+    isInProgress: boolean;
+    isPartiallyTicketed: boolean;
     isConfirmedTicketed: boolean;
     isDefinitivelyFailed: boolean;
     errorMessage: string | null;
@@ -1377,31 +2030,69 @@ export class BookingsService {
         ? inner.Passenger
         : [];
     const ticketNumbers = paxArray
-      .map((p: any) => p?.Ticket?.TicketNumber || p?.TicketNumber || null)
-      .filter((t): t is string => Boolean(t));
+      .map((p: any) => {
+        const raw = p?.Ticket?.TicketNumber ?? p?.TicketNumber ?? null;
+        return typeof raw === 'string' || typeof raw === 'number' ? String(raw).trim() : '';
+      })
+      .filter((t) => t.length > 0);
     const providerTicketIds = paxArray
       .map((p: any) =>
         p?.Ticket?.TicketId !== undefined && p?.Ticket?.TicketId !== null
-          ? String(p.Ticket.TicketId)
+          ? String(p.Ticket.TicketId).trim()
           : null,
       )
       .filter((t): t is string => Boolean(t));
 
-    const errorCode = Number(outer?.Error?.ErrorCode ?? inner?.Error?.ErrorCode ?? 0);
-    const errorMessage = outer?.Error?.ErrorMessage || inner?.Error?.ErrorMessage || null;
-    const responseStatus = Number(outer?.ResponseStatus ?? inner?.ResponseStatus ?? 0);
-    const ticketStatus = Number(inner?.TicketStatus ?? itinerary?.Status ?? 0);
+    const errorObj = outer?.Error ?? inner?.Error ?? null;
+    const hasErrorObject = errorObj !== null && typeof errorObj === 'object';
+    const rawErrorCode = hasErrorObject ? errorObj.ErrorCode : undefined;
+    const errorCode =
+      rawErrorCode !== undefined && rawErrorCode !== null ? Number(rawErrorCode) : null;
+    const errorMessage = errorObj?.ErrorMessage || null;
 
-    // TBO TicketStatus 1 = Ticketed, 5 = Confirmed/Ticketed; or PNR + ResponseStatus 1
+    const responseStatus = Number(outer?.ResponseStatus ?? inner?.ResponseStatus ?? 0);
+    const rawTicketStatus =
+      inner?.TicketStatus !== undefined && inner?.TicketStatus !== null
+        ? Number(inner.TicketStatus)
+        : itinerary?.TicketStatus !== undefined && itinerary?.TicketStatus !== null
+          ? Number(itinerary.TicketStatus)
+          : itinerary?.Status !== undefined && itinerary?.Status !== null
+            ? Number(itinerary.Status)
+            : null;
+
+    const expectedPassengerCount = Math.max(
+      1,
+      Array.isArray(booking?.passengers) && booking.passengers.length > 0
+        ? booking.passengers.length
+        : paxArray.length || 1,
+    );
+    const hasAllPassengerTickets = ticketNumbers.length >= expectedPassengerCount;
+    const isPartiallyTicketed =
+      ticketNumbers.length > 0 && ticketNumbers.length < expectedPassengerCount;
+    const isInProgress = rawTicketStatus === 5;
+    const hasNoProviderError = errorCode === null || errorCode === 0;
+    const hasConfirmedTicketStatus =
+      rawTicketStatus === 1 || rawTicketStatus === 6;
+
+    // Strict TBO confirmation:
+    // 1. Must have a PNR
+    // 2. ResponseStatus must be 1 (Success)
+    // 3. ErrorCode (if present) must be 0
+    // 4. TicketStatus must NOT be 5 (InProgress) and must confirm issuance (1 or 6, or omitted only when GetBookingDetails returns all verified passenger ticket numbers with ResponseStatus=1)
+    // 5. Every passenger must have a real, non-empty provider TicketNumber
     const isConfirmedTicketed =
       Boolean(pnr) &&
-      (errorCode === 0 || responseStatus === 1 || ticketStatus === 1 || ticketStatus === 5 || ticketNumbers.length > 0);
+      responseStatus === 1 &&
+      hasNoProviderError &&
+      !isInProgress &&
+      hasAllPassengerTickets &&
+      (hasConfirmedTicketStatus || rawTicketStatus === null);
 
     // Only treat as definitively failed if provider explicitly reports failure/cancellation and NO PNR exists
     const isDefinitivelyFailed =
       !pnr &&
       (responseStatus === 2 || responseStatus === 3 || responseStatus === 4) &&
-      errorCode > 0 &&
+      (errorCode !== null && errorCode > 0) &&
       Boolean(errorMessage) &&
       /cancel|failed|invalid|not found|expired/i.test(errorMessage);
 
@@ -1410,6 +2101,9 @@ export class BookingsService {
       tboBookingId,
       ticketNumbers,
       providerTicketIds,
+      ticketStatus: rawTicketStatus,
+      isInProgress,
+      isPartiallyTicketed,
       isConfirmedTicketed,
       isDefinitivelyFailed,
       errorMessage,
@@ -1437,6 +2131,20 @@ export class BookingsService {
     const tboBookingId = extracted.tboBookingId || booking.tboBookingId || `TBO-${Date.now()}`;
     const returnPnr = returnExtracted?.pnr || null;
     const returnBookingId = returnExtracted?.tboBookingId || null;
+    const appEnv = getAppEnvironmentConfig();
+    const tboConfig = getTboConfig();
+    const isDemoTicket = appEnv.isStaging || tboConfig.environment === 'STAGING';
+    const persistedRawResponse =
+      isDemoTicket && rawProviderData && typeof rawProviderData === 'object'
+        ? {
+            ...rawProviderData,
+            _stagingDemoMeta: {
+              isDemoTicket: true,
+              environment: 'STAGING',
+              notice: 'DEMO / NOT VALID FOR TRAVEL',
+            },
+          }
+        : rawProviderData;
 
     await this.prisma.$transaction(async (tx) => {
       if ((tx as any).providerBooking?.upsert) {
@@ -1445,14 +2153,14 @@ export class BookingsService {
           update: {
             providerPnr: pnr,
             providerBookingId: tboBookingId,
-            rawResponse: rawProviderData,
+            rawResponse: persistedRawResponse,
           },
           create: {
             bookingId: booking.id,
             providerName: 'TBO',
             providerPnr: pnr,
             providerBookingId: tboBookingId,
-            rawResponse: rawProviderData,
+            rawResponse: persistedRawResponse,
           },
         });
       } else if ((tx as any).providerBooking?.create) {
@@ -1462,13 +2170,28 @@ export class BookingsService {
             providerName: 'TBO',
             providerPnr: pnr,
             providerBookingId: tboBookingId,
-            rawResponse: rawProviderData,
+            rawResponse: persistedRawResponse,
           },
         });
       }
 
-      const brandingSnapshot =
-        booking.brandingSnapshot || this.eticketPdfService.buildBrandingSnapshot(booking);
+      const baseBrandingSnapshot =
+        booking.brandingSnapshot?.accountType
+          ? booking.brandingSnapshot
+          : {
+              ...this.eticketPdfService.buildBrandingSnapshot(booking),
+              ...(booking.brandingSnapshot?._bookingMeta
+                ? { _bookingMeta: booking.brandingSnapshot._bookingMeta }
+                : {}),
+            };
+      const brandingSnapshot = isDemoTicket
+        ? {
+            ...baseBrandingSnapshot,
+            isDemoTicket: true,
+            environment: 'STAGING',
+            demoNotice: 'DEMO / NOT VALID FOR TRAVEL',
+          }
+        : baseBrandingSnapshot;
       const originalItinerarySnapshot =
         booking.originalItinerarySnapshot ||
         (booking.segments || []).map((s: any) => ({
@@ -1504,23 +2227,29 @@ export class BookingsService {
       const existingTickets = Array.isArray(booking.tickets) ? booking.tickets : [];
       const existingObTickets = existingTickets.filter((t: any) => (t.tripIndicator || 1) === 1);
       const existingIbTickets = existingTickets.filter((t: any) => t.tripIndicator === 2);
+      const passengers = Array.isArray(booking.passengers) ? booking.passengers : [];
 
       if (existingObTickets.length === 0) {
-        const obAirline =
-          booking.segments?.find((s: any) => (s.tripIndicator || 1) === 1)?.airlineCode ||
-          booking.segments?.[0]?.airlineCode ||
-          'OW';
-        for (let i = 0; i < (booking.passengers || []).length; i++) {
-          const p = booking.passengers[i];
-          const providerTicketNo = extracted.ticketNumbers[i];
+        if (passengers.length > 0 && extracted.ticketNumbers.length < passengers.length) {
+          throw new Error(
+            `Cannot finalize booking ${booking.bookingReference} as TICKETED: only ${extracted.ticketNumbers.length}/${passengers.length} verified outbound ticket numbers received.`,
+          );
+        }
+        for (let i = 0; i < passengers.length; i++) {
+          const p = passengers[i];
+          const providerTicketNo = extracted.ticketNumbers[i]?.trim();
+          if (!providerTicketNo) {
+            throw new Error(
+              `Missing verified outbound ticket number for passenger ${p.firstName} ${p.lastName}; refusing synthetic ticket generation.`,
+            );
+          }
           const providerTicketId = extracted.providerTicketIds?.[i] || null;
-          const ticketNumber = providerTicketNo || `${obAirline}-${pnr}-${i + 1}`;
           await tx.ticket.create({
             data: {
               bookingId: booking.id,
               passengerId: p.id,
               tripIndicator: 1,
-              ticketNumber,
+              ticketNumber: providerTicketNo,
               providerTicketId,
               status: 'ISSUED',
             },
@@ -1529,21 +2258,27 @@ export class BookingsService {
       }
 
       if (returnPnr && existingIbTickets.length === 0) {
-        const ibAirline =
-          booking.segments?.find((s: any) => s.tripIndicator === 2)?.airlineCode ||
-          booking.segments?.[0]?.airlineCode ||
-          'OW';
-        for (let i = 0; i < (booking.passengers || []).length; i++) {
-          const p = booking.passengers[i];
-          const providerTicketNo = returnExtracted?.ticketNumbers[i];
+        const returnTicketNumbers = returnExtracted?.ticketNumbers || [];
+        if (passengers.length > 0 && returnTicketNumbers.length < passengers.length) {
+          throw new Error(
+            `Cannot finalize split round-trip booking ${booking.bookingReference} as TICKETED: only ${returnTicketNumbers.length}/${passengers.length} verified return ticket numbers received.`,
+          );
+        }
+        for (let i = 0; i < passengers.length; i++) {
+          const p = passengers[i];
+          const providerTicketNo = returnTicketNumbers[i]?.trim();
+          if (!providerTicketNo) {
+            throw new Error(
+              `Missing verified return ticket number for passenger ${p.firstName} ${p.lastName}; refusing synthetic ticket generation.`,
+            );
+          }
           const providerTicketId = returnExtracted?.providerTicketIds?.[i] || null;
-          const ticketNumber = providerTicketNo || `${ibAirline}-${returnPnr}-${i + 1}`;
           await tx.ticket.create({
             data: {
               bookingId: booking.id,
               passengerId: p.id,
               tripIndicator: 2,
-              ticketNumber,
+              ticketNumber: providerTicketNo,
               providerTicketId,
               status: 'ISSUED',
             },
@@ -1556,18 +2291,24 @@ export class BookingsService {
           bookingId: booking.id,
           fromStatus: booking.status,
           toStatus: BookingStatus.TICKETED,
-          reason: returnPnr
-            ? `Round-trip tickets issued by provider (Outbound PNR: ${pnr}, Return PNR: ${returnPnr})`
-            : `Tickets issued by provider with PNR: ${pnr}`,
+          reason: `${isDemoTicket ? '[STAGING DEMO - NOT VALID FOR TRAVEL] ' : ''}${
+            returnPnr
+              ? `Round-trip tickets issued by provider (Outbound PNR: ${pnr}, Return PNR: ${returnPnr})`
+              : `Tickets issued by provider with PNR: ${pnr}`
+          }`,
         },
       });
 
-      // Settle wallet reservation for B2B bookings, or directly debit TBO Provider Wallet for Admin/Individual bookings
+      // Settle wallet reservation for B2B bookings, or directly debit TBO Provider Wallet for Super Admin direct bookings
+      const ssrProviderCharges = Number(booking.priceBreakdown?.providerCharges || 0);
       const providerFare = roundMoney(
-        Number(booking.totalProviderFare) + Number(booking.totalTax),
+        Number(booking.totalProviderFare) + Number(booking.totalTax) + ssrProviderCharges,
       );
       const markup = roundMoney(Number(booking.totalMarkup));
       const sellingPrice = roundMoney(Number(booking.totalSellingPrice));
+      const isB2bAccountBooking = Boolean(
+        booking.businessAccountId && booking.businessAccount?.type !== 'INDIVIDUAL',
+      );
       const usedWallet =
         paymentMethod === 'BUSINESS_WALLET' || Boolean(booking.walletReservation);
       let settledReservation: any = null;
@@ -1581,6 +2322,7 @@ export class BookingsService {
       }
       if (
         !settledReservation &&
+        !isB2bAccountBooking &&
         typeof (this.walletService as any)?.debitProviderWalletForDirectBooking === 'function'
       ) {
         await this.walletService.debitProviderWalletForDirectBooking(
@@ -1605,10 +2347,36 @@ export class BookingsService {
         payments: true,
         walletReservation: true,
         tickets: true,
+        ssrs: true,
         statusHistory: { orderBy: { createdAt: 'desc' } },
       },
     });
-    return this.formatBookingSummary(updated!, requestingUser);
+    return this.formatBookingSummaryWithProviderTx(updated!, requestingUser);
+  }
+
+  private async formatBookingSummaryWithProviderTx(booking: any, requestingUser?: any) {
+    let providerWalletTx: { debit: any; refund: any } | null = null;
+    if (
+      booking &&
+      (!booking.payments || booking.payments.length === 0) &&
+      !booking.walletReservation &&
+      (this.prisma as any).providerWalletTransaction?.findMany
+    ) {
+      const prefix = booking.id.slice(0, 8).toUpperCase();
+      const txs = await this.prisma.providerWalletTransaction.findMany({
+        where: {
+          reference: { in: [`DEBIT-BOOK-${prefix}`, `REFUND-BOOK-${prefix}`] },
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+      if (txs.length > 0) {
+        providerWalletTx = {
+          debit: txs.find((t: any) => t.type === 'BOOKING_DEBIT') || null,
+          refund: txs.find((t: any) => t.type === 'BOOKING_REFUND') || null,
+        };
+      }
+    }
+    return this.formatBookingSummary(booking, requestingUser, providerWalletTx);
   }
 
   /**
@@ -1625,6 +2393,7 @@ export class BookingsService {
         businessAccount: true,
         payments: true,
         tickets: true,
+        ssrs: true,
         walletReservation: true,
         statusHistory: { orderBy: { createdAt: 'desc' } },
         cancellationRequests: { orderBy: { createdAt: 'desc' } },
@@ -1642,7 +2411,7 @@ export class BookingsService {
       this.eticketPdfService.assertBookingAccess(booking, requestingUser);
     }
 
-    return this.formatBookingSummary(booking, requestingUser);
+    return this.formatBookingSummaryWithProviderTx(booking, requestingUser);
   }
 
   /**
@@ -1831,15 +2600,19 @@ export class BookingsService {
       let extracted: ReturnType<BookingsService['extractProviderTicketingResult']>;
 
       if (booking.tboPnr && needsReturnLeg && booking.tickets.some((t: any) => (t.tripIndicator || 1) === 1)) {
+        const obTktNums = booking.tickets
+          .filter((t: any) => (t.tripIndicator || 1) === 1)
+          .map((t: any) => t.ticketNumber)
+          .filter(Boolean);
         extracted = {
           pnr: booking.tboPnr,
           tboBookingId: booking.tboBookingId || null,
-          ticketNumbers: booking.tickets
-            .filter((t: any) => (t.tripIndicator || 1) === 1)
-            .map((t: any) => t.ticketNumber)
-            .filter(Boolean),
+          ticketNumbers: obTktNums,
           providerTicketIds: [],
-          isConfirmedTicketed: true,
+          ticketStatus: 1,
+          isInProgress: false,
+          isPartiallyTicketed: obTktNums.length < Math.max(1, (booking.passengers || []).length),
+          isConfirmedTicketed: obTktNums.length >= Math.max(1, (booking.passengers || []).length),
           isDefinitivelyFailed: false,
           errorMessage: null,
         };
@@ -1956,8 +2729,20 @@ export class BookingsService {
 
       if (extracted.isDefinitivelyFailed && !booking.tboPnr) {
         await this.prisma.$transaction(async (tx) => {
+          let releasedReservation: any = null;
           if (booking.walletReservation && booking.walletReservation.status === 'PENDING') {
-            await this.walletService.releaseWalletReservation(
+            releasedReservation = await this.walletService.releaseWalletReservation(
+              tx,
+              booking.id,
+              `Provider reconciliation confirmed failure: ${extracted.errorMessage}`,
+            );
+          }
+
+          if (
+            !releasedReservation &&
+            typeof (this.walletService as any)?.refundProviderWalletDirectDebit === 'function'
+          ) {
+            await this.walletService.refundProviderWalletDirectDebit(
               tx,
               booking.id,
               `Provider reconciliation confirmed failure: ${extracted.errorMessage}`,
@@ -1987,8 +2772,18 @@ export class BookingsService {
         };
       }
 
+      // Rotate updatedAt on STILL_PENDING so stuck records do not starve the 25-row reconciliation sweep
+      if ((this.prisma as any).booking?.update) {
+        await this.prisma.booking
+          .update({
+            where: { id: booking.id },
+            data: { updatedAt: new Date() },
+          })
+          .catch(() => undefined);
+      }
+
       return {
-        ...this.formatBookingSummary(booking, { role: 'SUPER_ADMIN' }),
+        ...(await this.formatBookingSummaryWithProviderTx(booking, { role: 'SUPER_ADMIN' })),
         reconciliationOutcome: 'STILL_PENDING',
       };
     } catch (e: any) {
@@ -2006,8 +2801,16 @@ export class BookingsService {
         },
         responsePayloadMasked: { error: e?.message || 'Unknown provider error' },
       });
+      if ((this.prisma as any).booking?.update) {
+        await this.prisma.booking
+          .update({
+            where: { id: booking.id },
+            data: { updatedAt: new Date() },
+          })
+          .catch(() => undefined);
+      }
       return {
-        ...this.formatBookingSummary(booking, { role: 'SUPER_ADMIN' }),
+        ...(await this.formatBookingSummaryWithProviderTx(booking, { role: 'SUPER_ADMIN' })),
         reconciliationOutcome: 'PROVIDER_ERROR',
       };
     }
@@ -2034,7 +2837,71 @@ export class BookingsService {
    * Format booking summary cleanly separating customer-facing invoice amounts from internal provider cost/markup.
    * Internal providerBaseFare and platformMarkup are ONLY included for SUPER_ADMIN callers.
    */
-  private formatBookingSummary(booking: any, requestingUser?: any) {
+  /**
+   * Compute authoritative provider ticketing eligibility for the given booking.
+   * Mirrors the security guards inside confirmAndIssueBooking() so the checkout UI
+   * can disable submission upfront without relying on frontend environment variables.
+   */
+  private computeTicketingEligibility(booking: any): {
+    enabled: boolean;
+    mode: 'LIVE' | 'STAGING_DEMO' | 'DISABLED';
+    reason: string | null;
+  } {
+    const appEnv = getAppEnvironmentConfig();
+    const tboConfig = getTboConfig();
+
+    if (appEnv.isStaging && tboConfig.liveTicketingEnabled) {
+      return {
+        enabled: false,
+        mode: 'DISABLED',
+        reason:
+          'TBO_LIVE_TICKETING_ENABLED must remain false in STAGING. Use TBO_STAGING_DEMO_TICKETING_ENABLED=true.',
+      };
+    }
+
+    if (!canExecuteTicketing(tboConfig)) {
+      return {
+        enabled: false,
+        mode: 'DISABLED',
+        reason: `Provider ticketing is currently disabled in ${appEnv.appEnvironment} / ${tboConfig.environment} mode. No wallet funds were reserved or debited.`,
+      };
+    }
+
+    const isStagingDemo = appEnv.isStaging || isStagingDemoTicketing(tboConfig);
+    if (isStagingDemo) {
+      const account = booking?.businessAccount;
+      if (account && account.type !== 'INDIVIDUAL') {
+        if (
+          !tboConfig.demoBusinessAccountCode ||
+          account.code !== tboConfig.demoBusinessAccountCode
+        ) {
+          return {
+            enabled: false,
+            mode: 'DISABLED',
+            reason:
+              'Staging demo ticketing is restricted to the designated TBO_DEMO_BUSINESS_ACCOUNT_CODE test account. Real agency/corporate wallets are blocked in STAGING.',
+          };
+        }
+      }
+      return {
+        enabled: true,
+        mode: 'STAGING_DEMO',
+        reason: null,
+      };
+    }
+
+    return {
+      enabled: true,
+      mode: 'LIVE',
+      reason: null,
+    };
+  }
+
+  private formatBookingSummary(
+    booking: any,
+    requestingUser?: any,
+    providerWalletTx?: { debit: any; refund: any } | null,
+  ) {
     const isSuperAdmin = requestingUser?.role === 'SUPER_ADMIN';
 
     const totalSellingPrice = roundMoney(
@@ -2052,24 +2919,42 @@ export class BookingsService {
       Number(booking.priceBreakdown?.platformMarkup ?? booking.totalMarkup ?? 0),
     );
 
+    const passengersList = Array.isArray(booking.passengers) ? booking.passengers : [];
+    const issuedTickets = Array.isArray(booking.tickets)
+      ? booking.tickets.filter(
+          (t: any) => t.status === 'ISSUED' && typeof t.ticketNumber === 'string' && t.ticketNumber.trim().length > 0,
+        )
+      : [];
+    const expectedPaxCount = passengersList.length;
+    const obIssuedTickets = issuedTickets.filter((t: any) => (t.tripIndicator || 1) === 1);
+    const ibIssuedTickets = issuedTickets.filter((t: any) => t.tripIndicator === 2);
     const hasIssuedTickets =
-      Array.isArray(booking.tickets) &&
-      booking.tickets.some((t: any) => t.status === 'ISSUED' && Boolean(t.ticketNumber));
+      expectedPaxCount > 0
+        ? obIssuedTickets.length >= expectedPaxCount &&
+          (!booking.tboReturnResultIndex || ibIssuedTickets.length >= expectedPaxCount)
+        : issuedTickets.length > 0;
 
-    // Separate payment status from ticket issuance status
+    // Separate payment status from ticket issuance status (including ProviderWallet direct debits/refunds)
     const latestPayment = booking.payments?.[0] || null;
     const walletRes = booking.walletReservation || null;
+    const directDebit = providerWalletTx?.debit || null;
+    const directRefund = providerWalletTx?.refund || null;
+
     let paymentStatus: string = 'PENDING';
-    if (latestPayment?.status === 'SUCCESS' || walletRes?.status === 'SETTLED') {
+    if (
+      latestPayment?.status === 'SUCCESS' ||
+      walletRes?.status === 'SETTLED' ||
+      (directDebit && !directRefund)
+    ) {
       paymentStatus = 'SETTLED';
+    } else if (directRefund || latestPayment?.status === 'REFUNDED') {
+      paymentStatus = 'REFUNDED';
     } else if (walletRes?.status === 'PENDING') {
       paymentStatus = 'RESERVED';
     } else if (walletRes?.status === 'RELEASED') {
       paymentStatus = 'RELEASED';
     } else if (latestPayment?.status === 'FAILED') {
       paymentStatus = 'FAILED';
-    } else if (latestPayment?.status === 'REFUNDED') {
-      paymentStatus = 'REFUNDED';
     }
 
     let ticketStatus: string = 'NOT_ISSUED';
@@ -2077,11 +2962,23 @@ export class BookingsService {
       ticketStatus = 'ISSUED';
     } else if (booking.status === BookingStatus.PENDING_VERIFICATION) {
       ticketStatus = 'PENDING_VERIFICATION';
+    } else if (booking.status === BookingStatus.BOOKED) {
+      ticketStatus = 'BOOKED';
     } else if (booking.status === BookingStatus.CANCELLED) {
       ticketStatus = 'CANCELLED';
     } else if (booking.status === BookingStatus.FAILED) {
       ticketStatus = 'FAILED';
     }
+
+    const reconciliationQueued =
+      booking.status === BookingStatus.PENDING_VERIFICATION &&
+      Array.isArray(booking.statusHistory) &&
+      booking.statusHistory.some(
+        (h: any) =>
+          h.toStatus === BookingStatus.PENDING_VERIFICATION &&
+          typeof h.reason === 'string' &&
+          h.reason.includes('[RECONCILIATION_QUEUED]'),
+      );
 
     const priceBreakdownPayload: Record<string, any> = {
       customerBaseFare,
@@ -2098,12 +2995,22 @@ export class BookingsService {
       priceBreakdownPayload.providerTotalFare = roundMoney(providerBaseFare + totalTaxesAndFees);
     }
 
+    const isDemoTicket = Boolean(
+      booking.brandingSnapshot?.isDemoTicket ||
+        booking.providerBooking?.rawResponse?._stagingDemoMeta?.isDemoTicket,
+    );
+
     return {
       id: booking.id,
       bookingReference: booking.bookingReference,
       status: booking.status,
       paymentStatus,
       ticketStatus,
+      ticketingEligibility: this.computeTicketingEligibility(booking),
+      reconciliationQueued,
+      isDemoTicket,
+      ticketEnvironment: isDemoTicket ? 'STAGING' : 'PRODUCTION',
+      demoNotice: isDemoTicket ? 'DEMO / NOT VALID FOR TRAVEL' : null,
       isLcc: booking.isLcc,
       origin: booking.origin,
       destination: booking.destination,
@@ -2185,7 +3092,16 @@ export class BookingsService {
               currency: booking.currency || 'INR',
               method: 'BUSINESS_WALLET',
             }
-          : null,
+          : directDebit
+            ? {
+                status: directRefund ? 'REFUNDED' : 'SETTLED',
+                orderId: directDebit.reference,
+                paymentId: directRefund?.reference || null,
+                amount: Number(directDebit.amount),
+                currency: booking.currency || 'INR',
+                method: 'PROVIDER_WALLET',
+              }
+            : null,
       tickets: (booking.tickets || []).map((t: any) => ({
         ticketNumber: t.ticketNumber,
         passengerId: t.passengerId,
@@ -2193,6 +3109,15 @@ export class BookingsService {
         status: t.status,
         issueDate: t.issueDate.toISOString(),
       })),
+      ssrs: (booking.ssrs || []).map((s: any) => ({
+        id: s.id,
+        passengerId: s.passengerId,
+        ssrType: s.ssrType,
+        code: s.code,
+        description: s.description,
+        amount: roundMoney(Number(s.amount || 0)),
+      })),
+      gstDetails: (booking.brandingSnapshot as any)?._bookingMeta?.gstDetails || null,
       statusHistory: (booking.statusHistory || []).map((h: any) => ({
         fromStatus: h.fromStatus,
         toStatus: h.toStatus,

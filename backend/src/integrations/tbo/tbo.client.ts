@@ -3,6 +3,68 @@ import axios, { AxiosInstance } from 'axios';
 import { randomUUID } from 'crypto';
 import { getTboConfig, getTboStatusLabels, TboConfig, validateTboStartupConfig } from './tbo.config';
 import { TboLoggerService, TboLogEntry } from './tbo-logger.service';
+import { resolveAppEnvironment } from '../../config/app-environment';
+
+export interface TboGuardianDetails {
+  Title: string;
+  FirstName: string;
+  LastName: string;
+  PAN?: string;
+}
+
+export interface TboGstDetails {
+  gstNumber: string;
+  companyName: string;
+  companyAddress?: string;
+  companyContactNumber?: string;
+  companyEmail?: string;
+}
+
+export interface TboBaggageItem {
+  AirlineCode?: string;
+  FlightNumber?: string;
+  WayType?: number;
+  Code: string;
+  Description?: number | string;
+  Weight?: number;
+  Currency?: string;
+  Price: number;
+  Origin?: string;
+  Destination?: string;
+}
+
+export interface TboMealDynamicItem {
+  AirlineCode?: string;
+  FlightNumber?: string;
+  WayType?: number;
+  Code: string;
+  Description?: number | string;
+  AirlineDescription?: string;
+  Quantity?: number;
+  Currency?: string;
+  Price: number;
+  Origin?: string;
+  Destination?: string;
+}
+
+export interface TboSeatDynamicItem {
+  AirlineCode?: string;
+  FlightNumber?: string;
+  CraftType?: string;
+  Origin?: string;
+  Destination?: string;
+  AvailablityType?: number;
+  Description?: number | string;
+  Code: string;
+  RowNo?: string;
+  SeatNo?: string;
+  SeatType?: number;
+  SeatWayType?: number;
+  Compartment?: number;
+  Deck?: number;
+  Currency?: string;
+  Price: number;
+}
 
 export interface TboPassengerRequest {
   title: string;
@@ -13,6 +75,12 @@ export interface TboPassengerRequest {
   dateOfBirth?: string; // YYYY-MM-DDT00:00:00
   passportNo?: string;
   passportExpiry?: string;
+  pan?: string;
+  guardianDetails?: TboGuardianDetails;
+  gstDetails?: TboGstDetails;
+  baggage?: TboBaggageItem[];
+  mealDynamic?: TboMealDynamicItem[];
+  seatDynamic?: TboSeatDynamicItem[];
   addressLine1: string;
   city: string;
   countryCode: string;
@@ -25,6 +93,7 @@ export interface TboPassengerRequest {
     currency: string;
     baseFare: number;
     tax: number;
+    otherCharges?: number;
     yqTax?: number;
     additionalTxnFeePub?: number;
     additionalTxnFeeOfrd?: number;
@@ -39,7 +108,7 @@ export interface TboSearchRequestParams {
   adultCount: number;
   childCount: number;
   infantCount: number;
-  cabinClass?: number; // 1 = All/Economy
+  cabinClass?: number; // 1 = All, 2 = Economy, 3 = Premium Economy, 4 = Business, 5 = Premium Business, 6 = First
   journeyType?: 1 | 2; // 1 = OneWay, 2 = Return
 }
 
@@ -48,10 +117,39 @@ export interface TboBookTicketParams {
   resultIndex?: string;
   pnr?: string;
   bookingId?: string | number;
+  internalBookingId?: string;
+  bookingReference?: string;
   isLcc?: boolean;
   passengers: TboPassengerRequest[];
   agentReferenceNo?: string;
   preferredCurrency?: string;
+}
+
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000; // UTC+05:30
+
+/**
+ * TBO TokenId expires daily at 23:59:59 IST.
+ * Computes the next 23:55:00 IST expiry timestamp (5-minute safety margin before midnight IST).
+ */
+export function calculateTboTokenExpiryMs(nowMs = Date.now()): number {
+  const istNow = new Date(nowMs + IST_OFFSET_MS);
+  const istYear = istNow.getUTCFullYear();
+  const istMonth = istNow.getUTCMonth();
+  const istDay = istNow.getUTCDate();
+  // 23:55:00 IST expressed in UTC epoch ms
+  let targetUtcMs = Date.UTC(istYear, istMonth, istDay, 23, 55, 0, 0) - IST_OFFSET_MS;
+  if (targetUtcMs <= nowMs) {
+    targetUtcMs = Date.UTC(istYear, istMonth, istDay + 1, 23, 55, 0, 0) - IST_OFFSET_MS;
+  }
+  return Math.min(targetUtcMs, nowMs + 23 * 60 * 60 * 1000);
+}
+
+/**
+ * Detects TBO documented ErrorCode 6 (Invalid/Expired Token).
+ */
+export function isTboInvalidTokenResponse(data: any): boolean {
+  const code = data?.Response?.Error?.ErrorCode ?? data?.Error?.ErrorCode;
+  return code !== undefined && code !== null && Number(code) === 6;
 }
 
 @Injectable()
@@ -93,12 +191,8 @@ export class TboClient implements OnModuleInit {
    * Safe status check to ensure config is loaded without exposing credentials
    */
   getStatus() {
-    const liveTicketingEnabled = process.env.TBO_LIVE_TICKETING_ENABLED === 'true';
-    const environment: 'STAGING' | 'PRODUCTION' =
-      (process.env.TBO_ENVIRONMENT || '').toUpperCase() === 'PRODUCTION' ||
-      (liveTicketingEnabled && process.env.NODE_ENV === 'production')
-        ? 'PRODUCTION'
-        : 'STAGING';
+    const config = getTboConfig();
+    const { environment, liveTicketingEnabled } = config;
 
     const statusLabels = getTboStatusLabels({ environment, liveTicketingEnabled });
 
@@ -125,7 +219,12 @@ export class TboClient implements OnModuleInit {
       return this.cachedTokenId;
     }
 
-    if (!forceRefresh && this.pendingAuthPromise) {
+    if (forceRefresh) {
+      this.cachedTokenId = null;
+      this.tokenExpiresAt = 0;
+    }
+
+    if (this.pendingAuthPromise) {
       return this.pendingAuthPromise;
     }
 
@@ -160,18 +259,21 @@ export class TboClient implements OnModuleInit {
 
       if (data?.Status === 1 && data?.TokenId) {
         this.cachedTokenId = data.TokenId;
-        // Token valid for 24h; refresh after 23h
-        this.tokenExpiresAt = Date.now() + 23 * 60 * 60 * 1000;
+        // TBO tokens expire daily at 23:59:59 IST; cap cache at 23:55:00 IST
+        this.tokenExpiresAt = calculateTboTokenExpiryMs();
 
         this.tboLogger.logTransaction('redacted-logs', {
           environment: this.config.environment,
           agencyCode: this.config.agencyCode,
           apiUsername: this.config.userName,
           method: 'Authenticate',
+          endpoint: this.config.authUrl,
           timestamp: new Date().toISOString(),
           requestId,
           status: 'SUCCESS',
           httpStatus: response.status,
+          providerResponseStatus: data?.Status ?? 1,
+          providerErrorCode: data?.Error?.ErrorCode ?? 0,
           durationMs,
           request: requestPayload,
           response: data,
@@ -185,10 +287,13 @@ export class TboClient implements OnModuleInit {
           agencyCode: this.config.agencyCode,
           apiUsername: this.config.userName,
           method: 'Authenticate',
+          endpoint: this.config.authUrl,
           timestamp: new Date().toISOString(),
           requestId,
           status: 'FAILED',
           httpStatus: response.status,
+          providerResponseStatus: data?.Status ?? null,
+          providerErrorCode: data?.Error?.ErrorCode || 500,
           durationMs,
           request: requestPayload,
           response: data,
@@ -206,6 +311,7 @@ export class TboClient implements OnModuleInit {
         agencyCode: this.config.agencyCode,
         apiUsername: this.config.userName,
         method: 'Authenticate',
+        endpoint: this.config.authUrl,
         timestamp: new Date().toISOString(),
         requestId,
         status: 'FAILED',
@@ -223,19 +329,33 @@ export class TboClient implements OnModuleInit {
   }
 
   /**
+   * Safe single-retry wrapper for read-only TBO Air API calls on documented ErrorCode 6 (Invalid/Expired Token).
+   * Never loops infinitely (max 1 refresh retry).
+   */
+  private async executeSafeReadWithTokenRefresh<T>(
+    operation: (tokenId: string, retryCount: number) => Promise<T>,
+  ): Promise<T> {
+    const tokenId = await this.authenticate();
+    const firstResult = await operation(tokenId, 0);
+    if (isTboInvalidTokenResponse(firstResult)) {
+      this.logger.warn('[TBO-Auth] Received ErrorCode 6 (Invalid/Expired Token); refreshing token and retrying read operation once.');
+      const freshTokenId = await this.authenticate(true);
+      return operation(freshTokenId, 1);
+    }
+    return firstResult;
+  }
+
+  /**
    * 2. Flight Search
    */
   async search(params: TboSearchRequestParams, category: 'sample-verification' | 'redacted-logs' = 'redacted-logs') {
-    const tokenId = await this.authenticate();
-    const requestId = randomUUID();
-    const startTime = Date.now();
-
+    const cabinClassCode = params.cabinClass ?? 2; // Default 2 = Economy (1 = All)
     const isReturn = !!params.returnDate || params.journeyType === 2;
     const segments: any[] = [
       {
         Origin: params.origin.toUpperCase(),
         Destination: params.destination.toUpperCase(),
-        FlightCabinClass: (params.cabinClass || 1).toString(),
+        FlightCabinClass: cabinClassCode.toString(),
         PreferredDepartureTime: `${params.departureDate}T00:00:00`,
         PreferredArrivalTime: `${params.departureDate}T00:00:00`,
       },
@@ -245,273 +365,316 @@ export class TboClient implements OnModuleInit {
       segments.push({
         Origin: params.destination.toUpperCase(),
         Destination: params.origin.toUpperCase(),
-        FlightCabinClass: (params.cabinClass || 1).toString(),
+        FlightCabinClass: cabinClassCode.toString(),
         PreferredDepartureTime: `${params.returnDate}T00:00:00`,
         PreferredArrivalTime: `${params.returnDate}T00:00:00`,
       });
     }
 
-    const requestPayload = {
-      EndUserIp: this.config.endUserIp,
-      TokenId: tokenId,
-      AdultCount: params.adultCount.toString(),
-      ChildCount: params.childCount.toString(),
-      InfantCount: params.infantCount.toString(),
-      DirectFlight: 'false',
-      OneStopFlight: 'false',
-      JourneyType: isReturn ? '2' : '1',
-      PreferredAirlines: null,
-      Segments: segments,
-      Sources: null,
-    };
-
     const searchUrl = `${this.config.airUrl}Search`;
-    this.logger.log(
-      `[TBO-Search] [${requestId}] Request start -> ${params.origin} to ${params.destination} on ${params.departureDate} (JourneyType: ${params.journeyType}, Cabin: ${params.cabinClass || 1}, Timeout: ${this.config.searchTimeoutMs}ms)`,
-    );
 
-    try {
-      const response = await this.http.post(searchUrl, requestPayload, {
-        timeout: this.config.searchTimeoutMs,
-      });
-      const durationMs = Date.now() - startTime;
-      const data = response.data;
-      const traceId = data?.Response?.TraceId;
-      const status = data?.Response?.ResponseStatus === 1 ? 'SUCCESS' : 'FAILED';
+    return this.executeSafeReadWithTokenRefresh(async (tokenId, retryCount) => {
+      const requestId = randomUUID();
+      const startTime = Date.now();
+      const requestPayload = {
+        EndUserIp: this.config.endUserIp,
+        TokenId: tokenId,
+        AdultCount: params.adultCount.toString(),
+        ChildCount: params.childCount.toString(),
+        InfantCount: params.infantCount.toString(),
+        DirectFlight: 'false',
+        OneStopFlight: 'false',
+        JourneyType: isReturn ? '2' : '1',
+        PreferredAirlines: null,
+        Segments: segments,
+        Sources: null,
+      };
 
       this.logger.log(
-        `[TBO-Search] [${requestId}] Response received in ${durationMs}ms -> Status: ${status} | HTTP: ${response.status} | TraceId: ${traceId || 'N/A'}`,
+        `[TBO-Search] [${requestId}] Request start -> ${params.origin} to ${params.destination} on ${params.departureDate} (JourneyType: ${params.journeyType}, Cabin: ${cabinClassCode}, Retry: ${retryCount}, Timeout: ${this.config.searchTimeoutMs}ms)`,
       );
 
-      this.tboLogger.logTransaction(category, {
-        environment: this.config.environment,
-        agencyCode: this.config.agencyCode,
-        apiUsername: this.config.userName,
-        method: 'Search',
-        timestamp: new Date().toISOString(),
-        traceId,
-        requestId,
-        status,
-        httpStatus: response.status,
-        durationMs,
-        request: requestPayload,
-        response: data,
-        error: status === 'FAILED' ? data?.Response?.Error : null,
-      });
+      try {
+        const response = await this.http.post(searchUrl, requestPayload, {
+          timeout: this.config.searchTimeoutMs,
+        });
+        const durationMs = Date.now() - startTime;
+        const data = response.data;
+        const traceId = data?.Response?.TraceId;
+        const status = data?.Response?.ResponseStatus === 1 ? 'SUCCESS' : 'FAILED';
 
-      return data;
-    } catch (error: any) {
-      const durationMs = Date.now() - startTime;
-      this.logger.warn(
-        `[TBO-Search] [${requestId}] Request failed in ${durationMs}ms -> Error: [${error.code || 'HTTP_' + (error.response?.status || 500)}] ${error.message}`,
-      );
+        this.logger.log(
+          `[TBO-Search] [${requestId}] Response received in ${durationMs}ms -> Status: ${status} | HTTP: ${response.status} | TraceId: ${traceId || 'N/A'}`,
+        );
 
-      this.tboLogger.logTransaction('errors', {
-        environment: this.config.environment,
-        agencyCode: this.config.agencyCode,
-        apiUsername: this.config.userName,
-        method: 'Search',
-        timestamp: new Date().toISOString(),
-        requestId,
-        status: 'FAILED',
-        httpStatus: error.response?.status || 500,
-        durationMs,
-        request: requestPayload,
-        response: error.response?.data || { message: error.message },
-        error: { errorCode: error.code || 500, errorMessage: error.message },
-      });
-      throw error;
-    }
+        this.tboLogger.logTransaction(category, {
+          environment: this.config.environment,
+          agencyCode: this.config.agencyCode,
+          apiUsername: this.config.userName,
+          method: 'Search',
+          endpoint: searchUrl,
+          retryCount,
+          timestamp: new Date().toISOString(),
+          traceId,
+          requestId,
+          status,
+          httpStatus: response.status,
+          providerResponseStatus: data?.Response?.ResponseStatus ?? null,
+          providerErrorCode: data?.Response?.Error?.ErrorCode ?? null,
+          durationMs,
+          request: requestPayload,
+          response: data,
+          error: status === 'FAILED' ? data?.Response?.Error : null,
+        });
+
+        return data;
+      } catch (error: any) {
+        const durationMs = Date.now() - startTime;
+        this.logger.warn(
+          `[TBO-Search] [${requestId}] Request failed in ${durationMs}ms -> Error: [${error.code || 'HTTP_' + (error.response?.status || 500)}] ${error.message}`,
+        );
+
+        this.tboLogger.logTransaction('errors', {
+          environment: this.config.environment,
+          agencyCode: this.config.agencyCode,
+          apiUsername: this.config.userName,
+          method: 'Search',
+          endpoint: searchUrl,
+          retryCount,
+          timestamp: new Date().toISOString(),
+          requestId,
+          status: 'FAILED',
+          httpStatus: error.response?.status || 500,
+          durationMs,
+          request: requestPayload,
+          response: error.response?.data || { message: error.message },
+          error: { errorCode: error.code || 500, errorMessage: error.message },
+        });
+        throw error;
+      }
+    });
   }
 
   /**
    * 3. FareRule
    */
   async fareRule(traceId: string, resultIndex: string, category: 'sample-verification' | 'redacted-logs' = 'redacted-logs') {
-    const tokenId = await this.authenticate();
-    const requestId = randomUUID();
-    const startTime = Date.now();
-
-    const requestPayload = {
-      EndUserIp: this.config.endUserIp,
-      TokenId: tokenId,
-      TraceId: traceId,
-      ResultIndex: resultIndex,
-    };
-
     const url = `${this.config.airUrl}FareRule`;
-    try {
-      const response = await this.http.post(url, requestPayload, {
-        timeout: this.config.fareQuoteTimeoutMs,
-      });
-      const durationMs = Date.now() - startTime;
-      const data = response.data;
-      const status = data?.Response?.Error?.ErrorCode === 0 ? 'SUCCESS' : 'FAILED';
+    return this.executeSafeReadWithTokenRefresh(async (tokenId, retryCount) => {
+      const requestId = randomUUID();
+      const startTime = Date.now();
+      const requestPayload = {
+        EndUserIp: this.config.endUserIp,
+        TokenId: tokenId,
+        TraceId: traceId,
+        ResultIndex: resultIndex,
+      };
 
-      this.tboLogger.logTransaction(category, {
-        environment: this.config.environment,
-        agencyCode: this.config.agencyCode,
-        apiUsername: this.config.userName,
-        method: 'FareRule',
-        timestamp: new Date().toISOString(),
-        traceId,
-        requestId,
-        status,
-        httpStatus: response.status,
-        durationMs,
-        request: requestPayload,
-        response: data,
-        error: status === 'FAILED' ? data?.Response?.Error : null,
-      });
+      try {
+        const response = await this.http.post(url, requestPayload, {
+          timeout: this.config.fareQuoteTimeoutMs,
+        });
+        const durationMs = Date.now() - startTime;
+        const data = response.data;
+        const respStatus = data?.Response?.ResponseStatus;
+        const errCode = data?.Response?.Error?.ErrorCode;
+        const status =
+          (respStatus === undefined ? errCode === 0 : respStatus === 1 && (errCode === undefined || errCode === 0))
+            ? 'SUCCESS'
+            : 'FAILED';
 
-      return data;
-    } catch (error: any) {
-      const durationMs = Date.now() - startTime;
-      this.tboLogger.logTransaction('errors', {
-        environment: this.config.environment,
-        agencyCode: this.config.agencyCode,
-        apiUsername: this.config.userName,
-        method: 'FareRule',
-        timestamp: new Date().toISOString(),
-        traceId,
-        requestId,
-        status: 'FAILED',
-        httpStatus: error.response?.status || 500,
-        durationMs,
-        request: requestPayload,
-        response: error.response?.data || { message: error.message },
-        error: { errorCode: error.code || 500, errorMessage: error.message },
-      });
-      throw error;
-    }
+        this.tboLogger.logTransaction(category, {
+          environment: this.config.environment,
+          agencyCode: this.config.agencyCode,
+          apiUsername: this.config.userName,
+          method: 'FareRule',
+          endpoint: url,
+          retryCount,
+          timestamp: new Date().toISOString(),
+          traceId,
+          requestId,
+          status,
+          httpStatus: response.status,
+          providerResponseStatus: respStatus ?? null,
+          providerErrorCode: errCode ?? null,
+          durationMs,
+          request: requestPayload,
+          response: data,
+          error: status === 'FAILED' ? data?.Response?.Error : null,
+        });
+
+        return data;
+      } catch (error: any) {
+        const durationMs = Date.now() - startTime;
+        this.tboLogger.logTransaction('errors', {
+          environment: this.config.environment,
+          agencyCode: this.config.agencyCode,
+          apiUsername: this.config.userName,
+          method: 'FareRule',
+          endpoint: url,
+          retryCount,
+          timestamp: new Date().toISOString(),
+          traceId,
+          requestId,
+          status: 'FAILED',
+          httpStatus: error.response?.status || 500,
+          durationMs,
+          request: requestPayload,
+          response: error.response?.data || { message: error.message },
+          error: { errorCode: error.code || 500, errorMessage: error.message },
+        });
+        throw error;
+      }
+    });
   }
 
   /**
    * 4. FareQuote
    */
-  async fareQuote(traceId: string, resultIndex: string, category: 'sample-verification' | 'redacted-logs' = 'redacted-logs') {
-    const tokenId = await this.authenticate();
-    const requestId = randomUUID();
-    const startTime = Date.now();
-
-    const requestPayload = {
-      EndUserIp: this.config.endUserIp,
-      TokenId: tokenId,
-      TraceId: traceId,
-      ResultIndex: resultIndex,
-    };
-
+  async fareQuote(
+    traceId: string,
+    resultIndex: string,
+    category: 'sample-verification' | 'redacted-logs' = 'redacted-logs',
+    meta?: { bookingId?: string; bookingReference?: string },
+  ) {
     const url = `${this.config.airUrl}FareQuote`;
-    try {
-      const response = await this.http.post(url, requestPayload, {
-        timeout: this.config.fareQuoteTimeoutMs,
-      });
-      const durationMs = Date.now() - startTime;
-      const data = response.data;
-      const status = data?.Response?.ResponseStatus === 1 ? 'SUCCESS' : 'FAILED';
+    return this.executeSafeReadWithTokenRefresh(async (tokenId, retryCount) => {
+      const requestId = randomUUID();
+      const startTime = Date.now();
+      const requestPayload = {
+        EndUserIp: this.config.endUserIp,
+        TokenId: tokenId,
+        TraceId: traceId,
+        ResultIndex: resultIndex,
+      };
 
-      this.tboLogger.logTransaction(category, {
-        environment: this.config.environment,
-        agencyCode: this.config.agencyCode,
-        apiUsername: this.config.userName,
-        method: 'FareQuote',
-        timestamp: new Date().toISOString(),
-        traceId,
-        requestId,
-        status,
-        httpStatus: response.status,
-        durationMs,
-        request: requestPayload,
-        response: data,
-        error: status === 'FAILED' ? data?.Response?.Error : null,
-      });
+      try {
+        const response = await this.http.post(url, requestPayload, {
+          timeout: this.config.fareQuoteTimeoutMs,
+        });
+        const durationMs = Date.now() - startTime;
+        const data = response.data;
+        const status = data?.Response?.ResponseStatus === 1 ? 'SUCCESS' : 'FAILED';
 
-      return data;
-    } catch (error: any) {
-      const durationMs = Date.now() - startTime;
-      this.tboLogger.logTransaction('errors', {
-        environment: this.config.environment,
-        agencyCode: this.config.agencyCode,
-        apiUsername: this.config.userName,
-        method: 'FareQuote',
-        timestamp: new Date().toISOString(),
-        traceId,
-        requestId,
-        status: 'FAILED',
-        httpStatus: error.response?.status || 500,
-        durationMs,
-        request: requestPayload,
-        response: error.response?.data || { message: error.message },
-        error: { errorCode: error.code || 500, errorMessage: error.message },
-      });
-      throw error;
-    }
+        this.tboLogger.logTransaction(category, {
+          environment: this.config.environment,
+          agencyCode: this.config.agencyCode,
+          apiUsername: this.config.userName,
+          method: 'FareQuote',
+          endpoint: url,
+          bookingId: meta?.bookingId || null,
+          bookingReference: meta?.bookingReference || null,
+          retryCount,
+          timestamp: new Date().toISOString(),
+          traceId,
+          requestId,
+          status,
+          httpStatus: response.status,
+          providerResponseStatus: data?.Response?.ResponseStatus ?? null,
+          providerErrorCode: data?.Response?.Error?.ErrorCode ?? null,
+          durationMs,
+          request: requestPayload,
+          response: data,
+          error: status === 'FAILED' ? data?.Response?.Error : null,
+        });
+
+        return data;
+      } catch (error: any) {
+        const durationMs = Date.now() - startTime;
+        this.tboLogger.logTransaction('errors', {
+          environment: this.config.environment,
+          agencyCode: this.config.agencyCode,
+          apiUsername: this.config.userName,
+          method: 'FareQuote',
+          endpoint: url,
+          bookingId: meta?.bookingId || null,
+          bookingReference: meta?.bookingReference || null,
+          retryCount,
+          timestamp: new Date().toISOString(),
+          traceId,
+          requestId,
+          status: 'FAILED',
+          httpStatus: error.response?.status || 500,
+          durationMs,
+          request: requestPayload,
+          response: error.response?.data || { message: error.message },
+          error: { errorCode: error.code || 500, errorMessage: error.message },
+        });
+        throw error;
+      }
+    });
   }
 
   /**
    * 5. Special Service Request (SSR)
    */
   async ssr(traceId: string, resultIndex: string, category: 'sample-verification' | 'redacted-logs' = 'redacted-logs') {
-    const tokenId = await this.authenticate();
-    const requestId = randomUUID();
-    const startTime = Date.now();
-
-    const requestPayload = {
-      EndUserIp: this.config.endUserIp,
-      TokenId: tokenId,
-      TraceId: traceId,
-      ResultIndex: resultIndex,
-    };
-
     const url = `${this.config.airUrl}SSR`;
-    try {
-      const response = await this.http.post(url, requestPayload);
-      const durationMs = Date.now() - startTime;
-      const data = response.data;
-      const status = data?.Response?.ResponseStatus === 1 ? 'SUCCESS' : 'FAILED';
+    return this.executeSafeReadWithTokenRefresh(async (tokenId, retryCount) => {
+      const requestId = randomUUID();
+      const startTime = Date.now();
+      const requestPayload = {
+        EndUserIp: this.config.endUserIp,
+        TokenId: tokenId,
+        TraceId: traceId,
+        ResultIndex: resultIndex,
+      };
 
-      this.tboLogger.logTransaction(category, {
-        environment: this.config.environment,
-        agencyCode: this.config.agencyCode,
-        apiUsername: this.config.userName,
-        method: 'SSR',
-        timestamp: new Date().toISOString(),
-        traceId,
-        requestId,
-        status,
-        httpStatus: response.status,
-        durationMs,
-        request: requestPayload,
-        response: data,
-        error: status === 'FAILED' ? data?.Response?.Error : null,
-      });
+      try {
+        const response = await this.http.post(url, requestPayload);
+        const durationMs = Date.now() - startTime;
+        const data = response.data;
+        const status = data?.Response?.ResponseStatus === 1 ? 'SUCCESS' : 'FAILED';
 
-      return data;
-    } catch (error: any) {
-      const durationMs = Date.now() - startTime;
-      this.tboLogger.logTransaction('errors', {
-        environment: this.config.environment,
-        agencyCode: this.config.agencyCode,
-        apiUsername: this.config.userName,
-        method: 'SSR',
-        timestamp: new Date().toISOString(),
-        traceId,
-        requestId,
-        status: 'FAILED',
-        httpStatus: error.response?.status || 500,
-        durationMs,
-        request: requestPayload,
-        response: error.response?.data || { message: error.message },
-        error: { errorCode: error.code || 500, errorMessage: error.message },
-      });
-      throw error;
-    }
+        this.tboLogger.logTransaction(category, {
+          environment: this.config.environment,
+          agencyCode: this.config.agencyCode,
+          apiUsername: this.config.userName,
+          method: 'SSR',
+          endpoint: url,
+          retryCount,
+          timestamp: new Date().toISOString(),
+          traceId,
+          requestId,
+          status,
+          httpStatus: response.status,
+          providerResponseStatus: data?.Response?.ResponseStatus ?? null,
+          providerErrorCode: data?.Response?.Error?.ErrorCode ?? null,
+          durationMs,
+          request: requestPayload,
+          response: data,
+          error: status === 'FAILED' ? data?.Response?.Error : null,
+        });
+
+        return data;
+      } catch (error: any) {
+        const durationMs = Date.now() - startTime;
+        this.tboLogger.logTransaction('errors', {
+          environment: this.config.environment,
+          agencyCode: this.config.agencyCode,
+          apiUsername: this.config.userName,
+          method: 'SSR',
+          endpoint: url,
+          retryCount,
+          timestamp: new Date().toISOString(),
+          traceId,
+          requestId,
+          status: 'FAILED',
+          httpStatus: error.response?.status || 500,
+          durationMs,
+          request: requestPayload,
+          response: error.response?.data || { message: error.message },
+          error: { errorCode: error.code || 500, errorMessage: error.message },
+        });
+        throw error;
+      }
+    });
   }
 
   /**
-   * Normalize passenger title and map passenger payload for TBO Book / Ticket APIs.
+   * Normalize passenger title, LeadPax, GuardianDetails, GST, PAN, and SSRs for TBO Book / Ticket APIs.
    */
-  private mapPassengersForTbo(passengers: TboPassengerRequest[]) {
+  mapPassengersForTbo(passengers: TboPassengerRequest[]) {
     const titleCaseMap: Record<string, string> = {
       MR: 'Mr',
       MS: 'Ms',
@@ -520,9 +683,17 @@ export class TboClient implements OnModuleInit {
       MISS: 'Miss',
     };
 
+    // Rule 4: LeadPax must be true for ONLY ONE adult passenger (respect explicit isLeadPax on an adult first)
+    let leadIndex = passengers.findIndex((p) => p.paxType === 1 && p.isLeadPax === true);
+    if (leadIndex === -1) {
+      leadIndex = passengers.findIndex((p) => p.paxType === 1);
+    }
+    if (leadIndex === -1) {
+      leadIndex = 0;
+    }
+
     return passengers.map((p, index) => {
-      // Rule 4: LeadPax must be true for ONLY ONE passenger
-      const isLead = index === 0;
+      const isLead = index === leadIndex;
 
       const rawUpper = (p.title || '').trim().toUpperCase();
       let title = titleCaseMap[rawUpper] || p.title || (p.gender === 1 ? 'Mr' : 'Ms');
@@ -537,6 +708,13 @@ export class TboClient implements OnModuleInit {
       } else if (p.gender === 2 && !['Ms', 'Mrs', 'Miss'].includes(title)) {
         title = 'Ms';
       }
+
+      // Normalize 12-digit Indian mobile numbers (91XXXXXXXXXX) to 10 digits for domestic carriers
+      const rawDigits = p.contactNo ? p.contactNo.replace(/\D/g, '') : '';
+      const normalizedContact =
+        rawDigits.length === 12 && rawDigits.startsWith('91')
+          ? rawDigits.slice(2)
+          : rawDigits || '9999999999';
 
       const paxNode: any = {
         Title: title,
@@ -553,16 +731,50 @@ export class TboClient implements OnModuleInit {
         CountryCode: p.countryCode || 'IN',
         CountryName: p.countryName || 'India',
         Nationality: p.nationality || 'IN',
-        ContactNo: p.contactNo ? p.contactNo.replace(/\D/g, '') : '9999999999',
+        ContactNo: normalizedContact,
         Email: p.email || 'traveler@oneworldtours.example',
         IsLeadPax: isLead,
       };
+
+      if (p.pan && p.pan.trim()) {
+        paxNode.PAN = p.pan.trim().toUpperCase();
+      }
+
+      if (p.guardianDetails) {
+        paxNode.GuardianDetails = {
+          Title: titleCaseMap[p.guardianDetails.Title.toUpperCase()] || p.guardianDetails.Title,
+          FirstName: p.guardianDetails.FirstName,
+          LastName: p.guardianDetails.LastName,
+          ...(p.guardianDetails.PAN ? { PAN: p.guardianDetails.PAN.trim().toUpperCase() } : {}),
+        };
+      }
+
+      // Attach corporate/agency GST fields on the Lead Passenger per TBO specification
+      if (isLead && p.gstDetails?.gstNumber) {
+        paxNode.GSTNumber = p.gstDetails.gstNumber.trim().toUpperCase();
+        paxNode.GSTCompanyName = p.gstDetails.companyName.trim();
+        paxNode.GSTCompanyAddress = p.gstDetails.companyAddress?.trim() || '';
+        paxNode.GSTCompanyContactNumber = p.gstDetails.companyContactNumber?.replace(/\D/g, '') || '';
+        paxNode.GSTCompanyEmail = p.gstDetails.companyEmail?.trim() || '';
+      }
+
+      // Attach LCC SSR ancillary arrays (infants cannot hold seats or baggage)
+      if (p.paxType !== 3 && Array.isArray(p.baggage) && p.baggage.length > 0) {
+        paxNode.Baggage = p.baggage;
+      }
+      if (Array.isArray(p.mealDynamic) && p.mealDynamic.length > 0) {
+        paxNode.MealDynamic = p.mealDynamic;
+      }
+      if (p.paxType !== 3 && Array.isArray(p.seatDynamic) && p.seatDynamic.length > 0) {
+        paxNode.SeatDynamic = p.seatDynamic;
+      }
 
       if (p.fare) {
         paxNode.Fare = {
           Currency: p.fare.currency || 'INR',
           BaseFare: p.fare.baseFare,
           Tax: p.fare.tax,
+          OtherCharges: p.fare.otherCharges || 0,
           YQTax: p.fare.yqTax || 0,
           AdditionalTxnFeePub: p.fare.additionalTxnFeePub || 0,
           AdditionalTxnFeeOfrd: p.fare.additionalTxnFeeOfrd || 0,
@@ -577,6 +789,10 @@ export class TboClient implements OnModuleInit {
    * 6. Book (For GDS Non-LCC reservation hold)
    */
   async book(params: TboBookTicketParams, category: 'sample-verification' | 'redacted-logs' = 'redacted-logs') {
+    const appEnv = resolveAppEnvironment();
+    if (appEnv === 'TEST' || appEnv === 'LOCAL') {
+      throw new Error(`TBO Book HTTP calls are blocked in ${appEnv} mode.`);
+    }
     const tokenId = await this.authenticate();
     const requestId = randomUUID();
     const startTime = Date.now();
@@ -598,16 +814,27 @@ export class TboClient implements OnModuleInit {
       const data = response.data;
       const status = data?.ResponseStatus === 1 || data?.Response?.ResponseStatus === 1 ? 'SUCCESS' : 'FAILED';
 
+      // Never blindly retry Book; if explicit ErrorCode 6 with no PNR/BookingId, invalidate cached token so next call refreshes
+      if (isTboInvalidTokenResponse(data)) {
+        this.cachedTokenId = null;
+        this.tokenExpiresAt = 0;
+      }
+
       this.tboLogger.logTransaction(category, {
         environment: this.config.environment,
         agencyCode: this.config.agencyCode,
         apiUsername: this.config.userName,
         method: 'Book',
+        endpoint: url,
+        bookingId: params.internalBookingId || null,
+        bookingReference: params.bookingReference || null,
         timestamp: new Date().toISOString(),
         traceId: params.traceId,
         requestId,
         status,
         httpStatus: response.status,
+        providerResponseStatus: data?.Response?.ResponseStatus ?? data?.ResponseStatus ?? null,
+        providerErrorCode: data?.Response?.Error?.ErrorCode ?? data?.Error?.ErrorCode ?? null,
         durationMs,
         request: requestPayload,
         response: data,
@@ -622,6 +849,9 @@ export class TboClient implements OnModuleInit {
         agencyCode: this.config.agencyCode,
         apiUsername: this.config.userName,
         method: 'Book',
+        endpoint: url,
+        bookingId: params.internalBookingId || null,
+        bookingReference: params.bookingReference || null,
         timestamp: new Date().toISOString(),
         traceId: params.traceId,
         requestId,
@@ -640,6 +870,10 @@ export class TboClient implements OnModuleInit {
    * 7. Ticket (For LCC instant ticketing or GDS ticket issuance)
    */
   async ticket(params: TboBookTicketParams, category: 'sample-verification' | 'redacted-logs' = 'redacted-logs') {
+    const appEnv = resolveAppEnvironment();
+    if (appEnv === 'TEST' || appEnv === 'LOCAL') {
+      throw new Error(`TBO Ticket HTTP calls are blocked in ${appEnv} mode.`);
+    }
     const tokenId = await this.authenticate();
     const requestId = randomUUID();
     const startTime = Date.now();
@@ -674,16 +908,27 @@ export class TboClient implements OnModuleInit {
       const data = response.data;
       const status = data?.Response?.ResponseStatus === 1 || data?.ResponseStatus === 1 ? 'SUCCESS' : 'FAILED';
 
+      // Never blindly retry Ticket; invalidate token if TBO explicitly returned ErrorCode 6
+      if (isTboInvalidTokenResponse(data)) {
+        this.cachedTokenId = null;
+        this.tokenExpiresAt = 0;
+      }
+
       this.tboLogger.logTransaction(category, {
         environment: this.config.environment,
         agencyCode: this.config.agencyCode,
         apiUsername: this.config.userName,
         method: 'Ticket',
+        endpoint: url,
+        bookingId: params.internalBookingId || null,
+        bookingReference: params.bookingReference || null,
         timestamp: new Date().toISOString(),
         traceId: params.traceId,
         requestId,
         status,
         httpStatus: response.status,
+        providerResponseStatus: data?.Response?.ResponseStatus ?? data?.ResponseStatus ?? null,
+        providerErrorCode: data?.Response?.Error?.ErrorCode ?? data?.Error?.ErrorCode ?? null,
         durationMs,
         request: requestPayload,
         response: data,
@@ -698,6 +943,9 @@ export class TboClient implements OnModuleInit {
         agencyCode: this.config.agencyCode,
         apiUsername: this.config.userName,
         method: 'Ticket',
+        endpoint: url,
+        bookingId: params.internalBookingId || null,
+        bookingReference: params.bookingReference || null,
         timestamp: new Date().toISOString(),
         traceId: params.traceId,
         requestId,
@@ -716,65 +964,82 @@ export class TboClient implements OnModuleInit {
    * 8. GetBookingDetails
    */
   async getBookingDetails(
-    lookup: { bookingId?: string | number; pnr?: string; traceId?: string },
+    lookup: {
+      bookingId?: string | number;
+      pnr?: string;
+      traceId?: string;
+      internalBookingId?: string;
+      bookingReference?: string;
+    },
     category: 'sample-verification' | 'redacted-logs' = 'redacted-logs',
   ) {
-    const tokenId = await this.authenticate();
-    const requestId = randomUUID();
-    const startTime = Date.now();
-
-    const requestPayload: any = {
-      EndUserIp: this.config.endUserIp,
-      TokenId: tokenId,
-    };
-
-    if (lookup.bookingId) requestPayload.BookingId = lookup.bookingId.toString();
-    if (lookup.pnr) requestPayload.PNR = lookup.pnr;
-    if (lookup.traceId) requestPayload.TraceId = lookup.traceId;
-
     const url = `${this.config.airUrl}GetBookingDetails`;
-    try {
-      const response = await this.http.post(url, requestPayload);
-      const durationMs = Date.now() - startTime;
-      const data = response.data;
-      const status = data?.Response?.Error?.ErrorCode === 0 || data?.Response?.ResponseStatus === 1 ? 'SUCCESS' : 'FAILED';
+    return this.executeSafeReadWithTokenRefresh(async (tokenId, retryCount) => {
+      const requestId = randomUUID();
+      const startTime = Date.now();
 
-      this.tboLogger.logTransaction(category, {
-        environment: this.config.environment,
-        agencyCode: this.config.agencyCode,
-        apiUsername: this.config.userName,
-        method: 'GetBookingDetails',
-        timestamp: new Date().toISOString(),
-        traceId: lookup.traceId || null,
-        requestId,
-        status,
-        httpStatus: response.status,
-        durationMs,
-        request: requestPayload,
-        response: data,
-        error: status === 'FAILED' ? data?.Response?.Error : null,
-      });
+      const requestPayload: any = {
+        EndUserIp: this.config.endUserIp,
+        TokenId: tokenId,
+      };
 
-      return data;
-    } catch (error: any) {
-      const durationMs = Date.now() - startTime;
-      this.tboLogger.logTransaction('errors', {
-        environment: this.config.environment,
-        agencyCode: this.config.agencyCode,
-        apiUsername: this.config.userName,
-        method: 'GetBookingDetails',
-        timestamp: new Date().toISOString(),
-        traceId: lookup.traceId || null,
-        requestId,
-        status: 'FAILED',
-        httpStatus: error.response?.status || 500,
-        durationMs,
-        request: requestPayload,
-        response: error.response?.data || { message: error.message },
-        error: { errorCode: error.code || 500, errorMessage: error.message },
-      });
-      throw error;
-    }
+      if (lookup.bookingId) requestPayload.BookingId = lookup.bookingId.toString();
+      if (lookup.pnr) requestPayload.PNR = lookup.pnr;
+      if (lookup.traceId) requestPayload.TraceId = lookup.traceId;
+
+      try {
+        const response = await this.http.post(url, requestPayload);
+        const durationMs = Date.now() - startTime;
+        const data = response.data;
+        const status = data?.Response?.Error?.ErrorCode === 0 || data?.Response?.ResponseStatus === 1 ? 'SUCCESS' : 'FAILED';
+
+        this.tboLogger.logTransaction(category, {
+          environment: this.config.environment,
+          agencyCode: this.config.agencyCode,
+          apiUsername: this.config.userName,
+          method: 'GetBookingDetails',
+          endpoint: url,
+          bookingId: lookup.internalBookingId || null,
+          bookingReference: lookup.bookingReference || null,
+          retryCount,
+          timestamp: new Date().toISOString(),
+          traceId: lookup.traceId || null,
+          requestId,
+          status,
+          httpStatus: response.status,
+          providerResponseStatus: data?.Response?.ResponseStatus ?? null,
+          providerErrorCode: data?.Response?.Error?.ErrorCode ?? null,
+          durationMs,
+          request: requestPayload,
+          response: data,
+          error: status === 'FAILED' ? data?.Response?.Error : null,
+        });
+
+        return data;
+      } catch (error: any) {
+        const durationMs = Date.now() - startTime;
+        this.tboLogger.logTransaction('errors', {
+          environment: this.config.environment,
+          agencyCode: this.config.agencyCode,
+          apiUsername: this.config.userName,
+          method: 'GetBookingDetails',
+          endpoint: url,
+          bookingId: lookup.internalBookingId || null,
+          bookingReference: lookup.bookingReference || null,
+          retryCount,
+          timestamp: new Date().toISOString(),
+          traceId: lookup.traceId || null,
+          requestId,
+          status: 'FAILED',
+          httpStatus: error.response?.status || 500,
+          durationMs,
+          request: requestPayload,
+          response: error.response?.data || { message: error.message },
+          error: { errorCode: error.code || 500, errorMessage: error.message },
+        });
+        throw error;
+      }
+    });
   }
 
   /**

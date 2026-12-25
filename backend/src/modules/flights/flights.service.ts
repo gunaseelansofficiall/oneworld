@@ -14,7 +14,172 @@ import { PrismaService } from '../../database/prisma.service';
 import { FlightSearchInput, FareRuleInput, FareQuoteInput } from '../../common/validation';
 import { CabinClass, TripType } from '../../common/types';
 
-const DEFAULT_OFFER_TTL_MINUTES = parseInt(process.env.TBO_OFFER_TTL_MINUTES || '25', 10);
+export interface ParsedTboSsrCatalog {
+  hasAncillaries: boolean;
+  baggage: Array<{
+    code: string;
+    weight: number;
+    price: number;
+    currency: string;
+    origin?: string;
+    destination?: string;
+    wayType?: number;
+    airlineCode?: string;
+    flightNumber?: string;
+    description: string;
+  }>;
+  meals: Array<{
+    code: string;
+    description: string;
+    price: number;
+    currency: string;
+    origin?: string;
+    destination?: string;
+    wayType?: number;
+    airlineCode?: string;
+    flightNumber?: string;
+  }>;
+  seats: Array<{
+    code: string;
+    rowNo?: string;
+    seatNo?: string;
+    seatType?: number;
+    seatWayType?: number;
+    availablityType?: number;
+    price: number;
+    currency: string;
+    origin?: string;
+    destination?: string;
+    airlineCode?: string;
+    flightNumber?: string;
+    description: string;
+  }>;
+}
+
+export function parseTboSsrResponse(response: any): ParsedTboSsrCatalog {
+  const data = response?.Response;
+  if (!data || data.ResponseStatus !== 1) {
+    return {
+      hasAncillaries: false,
+      baggage: [],
+      meals: [],
+      seats: [],
+    };
+  }
+
+  const rawBaggageList = Array.isArray(data.Baggage?.[0])
+    ? data.Baggage[0]
+    : Array.isArray(data.Baggage)
+      ? data.Baggage
+      : [];
+  const baggage = rawBaggageList
+    .filter((b: any) => b && b.Code)
+    .map((b: any) => ({
+      code: String(b.Code),
+      weight: Number(b.Weight || 0),
+      price: Number(b.Price || 0),
+      currency: b.Currency || 'INR',
+      origin: b.Origin || undefined,
+      destination: b.Destination || undefined,
+      wayType: b.WayType ?? undefined,
+      airlineCode: b.AirlineCode || undefined,
+      flightNumber: b.FlightNumber || undefined,
+      description:
+        typeof b.Description === 'string' && b.Description.trim()
+          ? b.Description
+          : `${b.Weight || 0} Kg Additional Baggage`,
+    }));
+
+  const rawMealsList = Array.isArray(data.MealDynamic?.[0])
+    ? data.MealDynamic[0]
+    : Array.isArray(data.MealDynamic)
+      ? data.MealDynamic
+      : Array.isArray(data.Meal)
+        ? data.Meal
+        : [];
+  const meals = rawMealsList
+    .filter((m: any) => m && m.Code)
+    .map((m: any) => ({
+      code: String(m.Code),
+      description:
+        m.AirlineDescription ||
+        (typeof m.Description === 'string' && m.Description.trim() ? m.Description : null) ||
+        'Standard Inflight Meal',
+      price: Number(m.Price || 0),
+      currency: m.Currency || 'INR',
+      origin: m.Origin || undefined,
+      destination: m.Destination || undefined,
+      wayType: m.WayType ?? undefined,
+      airlineCode: m.AirlineCode || undefined,
+      flightNumber: m.FlightNumber || undefined,
+    }));
+
+  const seats: ParsedTboSsrCatalog['seats'] = [];
+  if (Array.isArray(data.SeatDynamic)) {
+    for (const sd of data.SeatDynamic) {
+      const segmentSeats = Array.isArray(sd?.SegmentSeat) ? sd.SegmentSeat : [];
+      for (const segSeat of segmentSeats) {
+        const rowSeats = Array.isArray(segSeat?.RowSeats) ? segSeat.RowSeats : [];
+        for (const row of rowSeats) {
+          const seatList = Array.isArray(row?.Seats) ? row.Seats : [];
+          for (const s of seatList) {
+            if (!s?.Code || s.Code === 'NoSeat') continue;
+            if (s.AvailablityType !== undefined && Number(s.AvailablityType) !== 1) continue;
+            seats.push({
+              code: String(s.Code),
+              rowNo: s.RowNo !== undefined ? String(s.RowNo) : undefined,
+              seatNo: s.SeatNo !== undefined ? String(s.SeatNo) : undefined,
+              seatType: s.SeatType !== undefined ? Number(s.SeatType) : undefined,
+              seatWayType: s.SeatWayType !== undefined ? Number(s.SeatWayType) : undefined,
+              availablityType: s.AvailablityType !== undefined ? Number(s.AvailablityType) : 1,
+              price: Number(s.Price || 0),
+              currency: s.Currency || 'INR',
+              origin: s.Origin || undefined,
+              destination: s.Destination || undefined,
+              airlineCode: s.AirlineCode || undefined,
+              flightNumber: s.FlightNumber || undefined,
+              description:
+                typeof s.Description === 'string' && s.Description.trim()
+                  ? s.Description
+                  : `Seat ${s.Code}`,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    hasAncillaries: baggage.length > 0 || meals.length > 0 || seats.length > 0,
+    baggage,
+    meals,
+    seats,
+  };
+}
+
+const DEFAULT_OFFER_TTL_MINUTES = parseInt(process.env.TBO_OFFER_TTL_MINUTES || '14', 10);
+
+/**
+ * Official TBO FlightCabinClass enumerator:
+ * 1 = All, 2 = Economy, 3 = Premium Economy, 4 = Business, 5 = Premium Business, 6 = First
+ */
+export function mapCabinClassToTboCode(cabinClass?: CabinClass | string): 1 | 2 | 3 | 4 | 6 {
+  const normalized = (cabinClass ?? CabinClass.ECONOMY).toString().trim().toUpperCase();
+  switch (normalized) {
+    case CabinClass.ALL:
+      return 1;
+    case CabinClass.ECONOMY:
+      return 2;
+    case CabinClass.PREMIUM_ECONOMY:
+      return 3;
+    case CabinClass.BUSINESS:
+      return 4;
+    case CabinClass.FIRST:
+      return 6;
+    default:
+      throw new BadRequestException(`Unsupported cabin class: ${cabinClass}`);
+  }
+}
 
 export interface FormattedFlightItinerary {
   resultIndex: string;
@@ -133,17 +298,8 @@ export class FlightsService {
 
     const isReturn = dto.tripType === TripType.ROUND_TRIP && !!dto.returnDate;
 
-    // Map cabin class to TBO numeric code (1 = All, 2 = Economy, 3 = Premium Economy, 4 = Business, 6 = First)
-    let tboCabinClass = 1;
-    if (dto.cabinClass === CabinClass.ECONOMY) {
-      tboCabinClass = 1; // 1 returns all available lowest economy and standard offers
-    } else if (dto.cabinClass === CabinClass.PREMIUM_ECONOMY) {
-      tboCabinClass = 3;
-    } else if (dto.cabinClass === CabinClass.BUSINESS) {
-      tboCabinClass = 4;
-    } else if (dto.cabinClass === CabinClass.FIRST) {
-      tboCabinClass = 6;
-    }
+    // Map cabin class to official TBO numeric code (1 = All, 2 = Economy, 3 = Premium Economy, 4 = Business, 6 = First)
+    const tboCabinClass = mapCabinClassToTboCode(dto.cabinClass);
 
     const tboParams = {
       origin,
@@ -740,7 +896,11 @@ export class FlightsService {
     }
 
     const data = response?.Response;
-    if (!data || data.Error?.ErrorCode !== 0) {
+    if (
+      !data ||
+      (data.ResponseStatus !== undefined && data.ResponseStatus !== 1) ||
+      (data.Error?.ErrorCode !== undefined && data.Error?.ErrorCode !== 0)
+    ) {
       const errorMsg = data?.Error?.ErrorMessage || 'Fare rules unavailable for this selection.';
       this.logger.warn(`TBO FareRule non-success: [${data?.Error?.ErrorCode}] ${errorMsg}`);
       throw new NotFoundException(errorMsg);
@@ -1035,7 +1195,7 @@ export class FlightsService {
             isPriceChanged,
             newFare: priceBreakdown.sellingPrice,
             currency: fare.Currency || 'INR',
-            expiresAt: new Date(Date.now() + 20 * 60 * 1000),
+            expiresAt: new Date(Date.now() + 14 * 60 * 1000),
             rawQuote: {
               traceId,
               resultIndex: confirmedResultIndex,
@@ -1116,40 +1276,35 @@ export class FlightsService {
       };
     }
 
-    const data = response?.Response;
-    if (!data || data.ResponseStatus !== 1) {
-      return {
-        traceId,
-        resultIndex,
-        hasAncillaries: false,
-        baggage: [],
-        meals: [],
-        seats: [],
-        includedBaggage: { checkIn: '15 Kg', cabin: '7 Kg' },
-      };
+    const parsed = parseTboSsrResponse(response);
+
+    // Cache trusted SSR catalog onto persisted FareQuote row if present so booking validation can verify prices without extra TBO calls
+    if (parsed.hasAncillaries && this.prisma?.fareQuote?.findFirst && this.prisma?.fareQuote?.update) {
+      try {
+        const fq = await this.prisma.fareQuote.findFirst({
+          where: { traceId, resultIndex },
+          orderBy: { createdAt: 'desc' },
+        });
+        if (fq && fq.rawQuote && typeof fq.rawQuote === 'object') {
+          await this.prisma.fareQuote.update({
+            where: { id: fq.id },
+            data: {
+              rawQuote: {
+                ...(fq.rawQuote as Record<string, unknown>),
+                _ssrCatalog: parsed,
+              } as any,
+            },
+          });
+        }
+      } catch {
+        // non-fatal SSR cache write
+      }
     }
-
-    const baggage = (data.Baggage?.[0] || data.Baggage || []).map((b: any) => ({
-      code: b.Code,
-      weight: b.Weight,
-      price: b.Price || 0,
-      description: b.Description || `${b.Weight} Kg Additional Baggage`,
-    }));
-
-    const meals = (data.MealDynamic?.[0] || data.Meal || []).map((m: any) => ({
-      code: m.Code,
-      description: m.Description || m.AirlineDescription || 'Standard Inflight Meal',
-      price: m.Price || 0,
-      airlineCode: m.AirlineCode,
-    }));
 
     return {
       traceId,
       resultIndex,
-      hasAncillaries: baggage.length > 0 || meals.length > 0,
-      baggage,
-      meals,
-      seats: [],
+      ...parsed,
       includedBaggage: { checkIn: '15 Kg', cabin: '7 Kg' },
     };
   }

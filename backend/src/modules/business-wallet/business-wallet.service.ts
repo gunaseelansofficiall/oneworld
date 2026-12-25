@@ -1,6 +1,7 @@
 import {
   Injectable,
   BadRequestException,
+  ForbiddenException,
   NotFoundException,
   Logger,
 } from '@nestjs/common';
@@ -9,6 +10,11 @@ import { PrismaService } from '../../database/prisma.service';
 import { FinancialLedgerService } from '../financial-ledger/financial-ledger.service';
 import { AllocateWalletFundsInput } from '../../common/validation';
 import { WalletReservationStatus, WalletTransactionType } from '../../common/types';
+import {
+  assertStagingDatabaseIsolation,
+  getAppEnvironmentConfig,
+} from '../../config/app-environment';
+import { getTboConfig } from '../../integrations/tbo/tbo.config';
 
 @Injectable()
 export class BusinessWalletService {
@@ -18,6 +24,12 @@ export class BusinessWalletService {
     private readonly prisma: PrismaService,
     private readonly ledgerService: FinancialLedgerService,
   ) {}
+
+  private async assertStagingIsolationIfRequired(
+    tx?: Prisma.TransactionClient,
+  ): Promise<void> {
+    await assertStagingDatabaseIsolation(this.prisma, tx);
+  }
 
   /**
    * Get or create wallet for a business account (initialized strictly with ₹0 balance)
@@ -50,6 +62,8 @@ export class BusinessWalletService {
     if (dto.amount <= 0) {
       throw new BadRequestException('Allocation amount must be strictly greater than 0.');
     }
+
+    await this.assertStagingIsolationIfRequired();
 
     return this.prisma.$transaction(async (tx) => {
       // 1. Verify business account is active
@@ -230,6 +244,8 @@ export class BusinessWalletService {
       throw new BadRequestException('Reservation amount must be strictly positive.');
     }
 
+    await this.assertStagingIsolationIfRequired(tx);
+
     let wallet = await this.getOrCreateWallet(tx, businessAccountId);
 
     // Lock the business_wallets row first to serialize concurrent reservations
@@ -356,6 +372,8 @@ export class BusinessWalletService {
     providerFare?: number,
     markupAmount?: number,
   ) {
+    await this.assertStagingIsolationIfRequired(tx);
+
     if (typeof (tx as any).$queryRaw === 'function') {
       await (tx as any).$queryRaw`SELECT id FROM wallet_reservations WHERE booking_id = ${bookingId}::uuid FOR UPDATE`;
     }
@@ -510,6 +528,14 @@ export class BusinessWalletService {
     markupAmount = 0,
     options?: { requireSufficientUnallocated?: boolean },
   ) {
+    await this.assertStagingIsolationIfRequired(tx);
+    const appEnv = getAppEnvironmentConfig();
+    const tboConfig = getTboConfig();
+    if (appEnv.isStaging || tboConfig.stagingDemoTicketingEnabled) {
+      throw new ForbiddenException(
+        'Super Admin direct ProviderWallet debits are blocked in STAGING demo mode.',
+      );
+    }
     const resolvedProviderFare = Math.round(Math.max(0, Number(providerFare) || 0) * 100) / 100;
     const resolvedSellingPrice = Math.round(Math.max(resolvedProviderFare, Number(sellingPrice) || 0) * 100) / 100;
     const resolvedMarkup = Math.round(Math.max(0, resolvedSellingPrice - resolvedProviderFare) * 100) / 100;
@@ -520,6 +546,11 @@ export class BusinessWalletService {
 
     const debitRef = `DEBIT-BOOK-${bookingId.slice(0, 8).toUpperCase()}`;
 
+    // Acquire row-level lock on provider_wallets BEFORE checking idempotency so concurrent calls serialize
+    if (typeof (tx as any).$queryRaw === 'function') {
+      await (tx as any).$queryRaw`SELECT id FROM provider_wallets WHERE provider_name = 'TBO' FOR UPDATE`;
+    }
+
     // Idempotency check so repeated reconciliation never double-debits
     if ((tx as any).providerWalletTransaction?.findFirst) {
       const existingDebit = await tx.providerWalletTransaction.findFirst({
@@ -528,10 +559,6 @@ export class BusinessWalletService {
       if (existingDebit) {
         return existingDebit;
       }
-    }
-
-    if (typeof (tx as any).$queryRaw === 'function') {
-      await (tx as any).$queryRaw`SELECT id FROM provider_wallets WHERE provider_name = 'TBO' FOR UPDATE`;
     }
 
     const providerWallet = await tx.providerWallet.findUnique({
@@ -556,10 +583,11 @@ export class BusinessWalletService {
       );
     }
 
-    const newVerified = new Prisma.Decimal(
+    const fareDec = new Prisma.Decimal(resolvedProviderFare);
+    let updatedVerified = new Prisma.Decimal(
       Math.round(Math.max(0, Number(providerWallet.verifiedBalance) - resolvedProviderFare) * 100) / 100,
     );
-    const newUnallocated = new Prisma.Decimal(
+    let updatedUnallocated = new Prisma.Decimal(
       Math.round(Math.max(0, Number(providerWallet.unallocatedBalance) - resolvedProviderFare) * 100) / 100,
     );
 
@@ -567,7 +595,6 @@ export class BusinessWalletService {
       options?.requireSufficientUnallocated &&
       typeof (tx.providerWallet as any).updateMany === 'function'
     ) {
-      const fareDec = new Prisma.Decimal(resolvedProviderFare);
       const res = await (tx.providerWallet as any).updateMany({
         where: {
           id: providerWallet.id,
@@ -583,22 +610,39 @@ export class BusinessWalletService {
           `Insufficient funds in Central Provider Wallet. Available Pool: ₹${Number(providerWallet.unallocatedBalance).toFixed(2)}, Required: ₹${resolvedProviderFare.toFixed(2)}.`,
         );
       }
-    } else {
-      await tx.providerWallet.update({
+      const refreshedWallet = await tx.providerWallet.findUnique({
         where: { id: providerWallet.id },
-        data: {
-          verifiedBalance: newVerified,
-          unallocatedBalance: newUnallocated,
-        },
       });
+      if (refreshedWallet) {
+        updatedVerified = new Prisma.Decimal(refreshedWallet.verifiedBalance);
+        updatedUnallocated = new Prisma.Decimal(refreshedWallet.unallocatedBalance);
+      }
+    } else {
+      const updated = await tx.providerWallet.update({
+        where: { id: providerWallet.id },
+        data:
+          typeof (tx as any).$queryRaw === 'function'
+            ? {
+                verifiedBalance: { decrement: fareDec },
+                unallocatedBalance: { decrement: fareDec },
+              }
+            : {
+                verifiedBalance: updatedVerified,
+                unallocatedBalance: updatedUnallocated,
+              },
+      });
+      if (updated) {
+        updatedVerified = new Prisma.Decimal(updated.verifiedBalance);
+        updatedUnallocated = new Prisma.Decimal(updated.unallocatedBalance);
+      }
     }
 
     const ptx = (tx as any).providerWalletTransaction?.create
       ? await tx.providerWalletTransaction.create({
           data: {
             providerWalletId: providerWallet.id,
-            amount: new Prisma.Decimal(resolvedProviderFare),
-            balanceAfter: newVerified,
+            amount: fareDec,
+            balanceAfter: updatedVerified,
             type: 'BOOKING_DEBIT',
             reference: debitRef,
             notes: `Provider fare debit for direct/admin ticket issuance ${bookingId}`,
@@ -632,22 +676,29 @@ export class BusinessWalletService {
     }
 
     this.logger.log(
-      `Debited TBO Provider Wallet ₹${resolvedProviderFare.toFixed(2)} for direct booking ${bookingId} (Verified: ₹${newVerified}, Pool: ₹${newUnallocated})`,
+      `Debited TBO Provider Wallet ₹${resolvedProviderFare.toFixed(2)} for direct booking ${bookingId} (Verified: ₹${updatedVerified}, Pool: ₹${updatedUnallocated})`,
     );
     return ptx;
   }
 
   /**
    * Refund a previous direct Provider Wallet booking debit (e.g. if a pending Super Admin direct booking
-   * is cancelled or rejected pre-ticketing). Idempotent per bookingId.
+   * is cancelled or rejected pre-ticketing or definitively failed on reconciliation). Idempotent per bookingId.
    */
   async refundProviderWalletDirectDebit(
     tx: Prisma.TransactionClient,
     bookingId: string,
     reason = 'Booking cancelled or failed before ticketing',
   ) {
+    await this.assertStagingIsolationIfRequired(tx);
+
     if (!(tx as any).providerWallet?.findUnique || !(tx as any).providerWalletTransaction?.findFirst) {
       return null;
+    }
+
+    // Acquire row-level lock on provider_wallets BEFORE checking refund idempotency to prevent double refunds & lost updates
+    if (typeof (tx as any).$queryRaw === 'function') {
+      await (tx as any).$queryRaw`SELECT id FROM provider_wallets WHERE provider_name = 'TBO' FOR UPDATE`;
     }
 
     const debitRef = `DEBIT-BOOK-${bookingId.slice(0, 8).toUpperCase()}`;
@@ -675,26 +726,34 @@ export class BusinessWalletService {
     }
 
     const refundAmount = Math.round(Number(originalDebit.amount) * 100) / 100;
-    const newVerified = new Prisma.Decimal(
+    const refundDecimal = new Prisma.Decimal(refundAmount);
+    const computedVerified = new Prisma.Decimal(
       Math.round((Number(providerWallet.verifiedBalance) + refundAmount) * 100) / 100,
     );
-    const newUnallocated = new Prisma.Decimal(
+    const computedUnallocated = new Prisma.Decimal(
       Math.round((Number(providerWallet.unallocatedBalance) + refundAmount) * 100) / 100,
     );
 
-    await tx.providerWallet.update({
+    const updatedWallet = await tx.providerWallet.update({
       where: { id: providerWallet.id },
-      data: {
-        verifiedBalance: newVerified,
-        unallocatedBalance: newUnallocated,
-      },
+      data:
+        typeof (tx as any).$queryRaw === 'function'
+          ? {
+              verifiedBalance: { increment: refundDecimal },
+              unallocatedBalance: { increment: refundDecimal },
+            }
+          : {
+              verifiedBalance: computedVerified,
+              unallocatedBalance: computedUnallocated,
+            },
     });
+    const finalVerified = updatedWallet?.verifiedBalance ?? computedVerified;
 
     const refundTx = await tx.providerWalletTransaction.create({
       data: {
         providerWalletId: providerWallet.id,
-        amount: new Prisma.Decimal(refundAmount),
-        balanceAfter: newVerified,
+        amount: refundDecimal,
+        balanceAfter: finalVerified,
         type: 'BOOKING_REFUND',
         reference: refundRef,
         notes: `Refund direct provider debit for booking ${bookingId}: ${reason}`,
@@ -714,19 +773,22 @@ export class BusinessWalletService {
     }
 
     this.logger.log(
-      `Refunded TBO Provider Wallet ₹${refundAmount.toFixed(2)} for cancelled direct booking ${bookingId}`,
+      `Refunded TBO Provider Wallet ₹${refundAmount.toFixed(2)} for cancelled/failed direct booking ${bookingId}`,
     );
     return refundTx;
   }
 
   /**
-   * Release reserved funds back to available balance if booking fails or times out
+   * Release reserved funds back to available balance if booking fails or times out.
+   * Acquires row-level locks on both wallet_reservations and business_wallets to prevent lost-update races.
    */
   async releaseWalletReservation(
     tx: Prisma.TransactionClient,
     bookingId: string,
     reason = 'Booking cancelled or failed',
   ) {
+    await this.assertStagingIsolationIfRequired(tx);
+
     if (typeof (tx as any).$queryRaw === 'function') {
       await (tx as any).$queryRaw`SELECT id FROM wallet_reservations WHERE booking_id = ${bookingId}::uuid FOR UPDATE`;
     }
@@ -754,20 +816,39 @@ export class BusinessWalletService {
       }
     }
 
-    const amount = Number(reservation.amount);
+    const amount = Math.round(Number(reservation.amount) * 100) / 100;
+    const amountDecimal = new Prisma.Decimal(amount);
     const wallet = reservation.businessWallet;
 
-    const newAvailable = new Prisma.Decimal(Number(wallet.availableBalance) + amount);
-    const newReserved = new Prisma.Decimal(Math.max(0, Number(wallet.reservedBalance) - amount));
+    // Lock business_wallets row and re-read latest balances to prevent lost-update races
+    if (typeof (tx as any).$queryRaw === 'function') {
+      await (tx as any).$queryRaw`SELECT id FROM business_wallets WHERE id = ${wallet.id}::uuid FOR UPDATE`;
+    }
+    const lockedWallet =
+      (await tx.businessWallet.findUnique({ where: { id: wallet.id } })) || wallet;
 
-    // 1. Restore balances
-    await tx.businessWallet.update({
+    const computedAvailable = new Prisma.Decimal(
+      Math.round((Number(lockedWallet.availableBalance) + amount) * 100) / 100,
+    );
+    const computedReserved = new Prisma.Decimal(
+      Math.round(Math.max(0, Number(lockedWallet.reservedBalance) - amount) * 100) / 100,
+    );
+
+    // 1. Restore balances atomically
+    const updatedWallet = await tx.businessWallet.update({
       where: { id: wallet.id },
-      data: {
-        availableBalance: newAvailable,
-        reservedBalance: newReserved,
-      },
+      data:
+        typeof (tx as any).$queryRaw === 'function'
+          ? {
+              availableBalance: { increment: amountDecimal },
+              reservedBalance: { decrement: amountDecimal },
+            }
+          : {
+              availableBalance: computedAvailable,
+              reservedBalance: computedReserved,
+            },
     });
+    const newAvailable = updatedWallet?.availableBalance ?? computedAvailable;
 
     // 2. Mark reservation released
     const updatedReservation = await tx.walletReservation.update({
@@ -819,6 +900,8 @@ export class BusinessWalletService {
     if (refundAmount <= 0) {
       throw new BadRequestException('Refund amount must be positive.');
     }
+
+    await this.assertStagingIsolationIfRequired();
 
     return this.prisma.$transaction(async (tx) => {
       let wallet = await this.getOrCreateWallet(tx, businessAccountId);

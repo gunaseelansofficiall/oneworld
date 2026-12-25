@@ -1,3 +1,5 @@
+import { resolveAppEnvironment } from '../../config/app-environment';
+
 export interface TboConfig {
   authUrl: string;
   airUrl: string;
@@ -8,6 +10,10 @@ export interface TboConfig {
   agencyCode: string;
   environment: 'STAGING' | 'PRODUCTION';
   liveTicketingEnabled: boolean;
+  stagingDemoTicketingEnabled: boolean;
+  stagingPostBookingEnabled: boolean;
+  postBookingEnabled: boolean;
+  demoBusinessAccountCode: string;
   searchTimeoutMs: number;
   fareQuoteTimeoutMs: number;
   authTimeoutMs: number;
@@ -15,20 +21,62 @@ export interface TboConfig {
 
 export interface TboStatusLabels {
   environmentLabel: 'Staging / Certification' | 'Production Environment';
-  ticketingLabel: 'Live Ticketing Enabled' | 'Live Ticketing Disabled';
+  ticketingLabel:
+    | 'Live Ticketing Enabled'
+    | 'Staging Demo Ticketing Enabled'
+    | 'Live Ticketing Disabled';
   modeLabel: string;
 }
 
+export function canExecuteTicketing(
+  config: Pick<TboConfig, 'environment' | 'liveTicketingEnabled' | 'stagingDemoTicketingEnabled'>,
+): boolean {
+  const appEnv = resolveAppEnvironment();
+  if (appEnv === 'LOCAL') {
+    return false;
+  }
+  if (config.environment === 'PRODUCTION') {
+    return config.liveTicketingEnabled === true;
+  }
+  return config.stagingDemoTicketingEnabled === true && !config.liveTicketingEnabled;
+}
+
+export function isStagingDemoTicketing(
+  config: Pick<TboConfig, 'environment' | 'stagingDemoTicketingEnabled'>,
+): boolean {
+  return config.environment === 'STAGING' && config.stagingDemoTicketingEnabled === true;
+}
+
+export function canExecutePostBooking(
+  config: Pick<
+    TboConfig,
+    'environment' | 'liveTicketingEnabled' | 'postBookingEnabled' | 'stagingPostBookingEnabled'
+  >,
+): boolean {
+  if (config.environment === 'STAGING') {
+    return config.stagingPostBookingEnabled === true;
+  }
+  return config.liveTicketingEnabled === true && config.postBookingEnabled === true;
+}
+
 export function getTboStatusLabels(
-  config: Pick<TboConfig, 'environment' | 'liveTicketingEnabled'>,
+  config: Pick<TboConfig, 'environment' | 'liveTicketingEnabled'> &
+    Partial<Pick<TboConfig, 'stagingDemoTicketingEnabled'>>,
 ): TboStatusLabels {
   const environmentLabel: TboStatusLabels['environmentLabel'] =
     config.environment === 'PRODUCTION'
       ? 'Production Environment'
       : 'Staging / Certification';
-  const ticketingLabel: TboStatusLabels['ticketingLabel'] = config.liveTicketingEnabled
-    ? 'Live Ticketing Enabled'
-    : 'Live Ticketing Disabled';
+  const ticketingLabel: TboStatusLabels['ticketingLabel'] =
+    config.environment === 'PRODUCTION'
+      ? config.liveTicketingEnabled
+        ? 'Live Ticketing Enabled'
+        : 'Live Ticketing Disabled'
+      : config.stagingDemoTicketingEnabled
+        ? 'Staging Demo Ticketing Enabled'
+        : config.liveTicketingEnabled
+          ? 'Live Ticketing Enabled'
+          : 'Live Ticketing Disabled';
 
   const modeLabel =
     config.environment === 'PRODUCTION'
@@ -54,11 +102,17 @@ function isPlaceholder(value?: string): boolean {
 
 export const getTboConfig = (): TboConfig => {
   const liveTicketingEnabled = process.env.TBO_LIVE_TICKETING_ENABLED === 'true';
-  const rawEnv = (process.env.TBO_ENVIRONMENT || '').toUpperCase();
+  const stagingDemoTicketingEnabled = process.env.TBO_STAGING_DEMO_TICKETING_ENABLED === 'true';
+  const stagingPostBookingEnabled = process.env.TBO_STAGING_POST_BOOKING_ENABLED === 'true';
+  const postBookingEnabled = process.env.TBO_POST_BOOKING_ENABLED === 'true';
+  const demoBusinessAccountCode = (process.env.TBO_DEMO_BUSINESS_ACCOUNT_CODE || '').trim();
+  const rawEnv = (process.env.TBO_ENVIRONMENT || '').trim().toUpperCase();
   const environment: 'STAGING' | 'PRODUCTION' =
-    rawEnv === 'PRODUCTION' || (liveTicketingEnabled && process.env.NODE_ENV === 'production')
-      ? 'PRODUCTION'
-      : 'STAGING';
+    rawEnv === 'STAGING'
+      ? 'STAGING'
+      : rawEnv === 'PRODUCTION' || (liveTicketingEnabled && process.env.NODE_ENV === 'production')
+        ? 'PRODUCTION'
+        : 'STAGING';
 
   return {
     authUrl:
@@ -74,6 +128,10 @@ export const getTboConfig = (): TboConfig => {
     agencyCode: process.env.TBO_AGENCY_CODE || 'MAAO712',
     environment,
     liveTicketingEnabled,
+    stagingDemoTicketingEnabled,
+    stagingPostBookingEnabled,
+    postBookingEnabled,
+    demoBusinessAccountCode,
     searchTimeoutMs: parseInt(process.env.TBO_SEARCH_TIMEOUT_MS || '45000', 10),
     fareQuoteTimeoutMs: parseInt(process.env.TBO_FARE_QUOTE_TIMEOUT_MS || '25000', 10),
     authTimeoutMs: parseInt(process.env.TBO_AUTH_TIMEOUT_MS || '10000', 10),
@@ -81,10 +139,27 @@ export const getTboConfig = (): TboConfig => {
 };
 
 /**
- * Validate required TBO configuration at startup when live ticketing is enabled.
- * Prevents misconfigured production deployments from attempting live ticketing.
+ * Validate required TBO configuration at startup when ticketing is enabled.
+ * Prevents misconfigured production or staging deployments from unsafe execution.
  */
-export function validateTboStartupConfig(config: TboConfig): {
+export function validateTboStartupConfig(
+  config: Omit<
+    TboConfig,
+    | 'stagingDemoTicketingEnabled'
+    | 'stagingPostBookingEnabled'
+    | 'postBookingEnabled'
+    | 'demoBusinessAccountCode'
+  > &
+    Partial<
+      Pick<
+        TboConfig,
+        | 'stagingDemoTicketingEnabled'
+        | 'stagingPostBookingEnabled'
+        | 'postBookingEnabled'
+        | 'demoBusinessAccountCode'
+      >
+    >,
+): {
   valid: boolean;
   errors: string[];
   warnings: string[];
@@ -92,14 +167,33 @@ export function validateTboStartupConfig(config: TboConfig): {
   const errors: string[] = [];
   const warnings: string[] = [];
 
-  if (config.liveTicketingEnabled) {
+  if (config.environment === 'STAGING' && config.liveTicketingEnabled) {
+    errors.push(
+      'TBO_LIVE_TICKETING_ENABLED must remain false in STAGING. Use TBO_STAGING_DEMO_TICKETING_ENABLED=true for staging demo ticketing.',
+    );
+  }
+  if (config.environment === 'PRODUCTION' && config.stagingDemoTicketingEnabled) {
+    errors.push(
+      'TBO_STAGING_DEMO_TICKETING_ENABLED cannot be true when TBO_ENVIRONMENT=PRODUCTION.',
+    );
+  }
+  if (config.environment === 'PRODUCTION' && config.stagingPostBookingEnabled) {
+    errors.push(
+      'TBO_STAGING_POST_BOOKING_ENABLED cannot be true when TBO_ENVIRONMENT=PRODUCTION.',
+    );
+  }
+
+  const ticketingActive =
+    config.liveTicketingEnabled || config.stagingDemoTicketingEnabled;
+
+  if (ticketingActive) {
     if (!config.authUrl || !/^https?:\/\//i.test(config.authUrl)) {
-      errors.push('TBO_AUTH_URL must be a valid HTTP(S) URL when TBO_LIVE_TICKETING_ENABLED=true.');
+      errors.push('TBO_AUTH_URL must be a valid HTTP(S) URL when ticketing is enabled.');
     }
     if (!config.airUrl || !/^https?:\/\//i.test(config.airUrl)) {
-      errors.push('TBO_AIR_URL must be a valid HTTP(S) URL when TBO_LIVE_TICKETING_ENABLED=true.');
+      errors.push('TBO_AIR_URL must be a valid HTTP(S) URL when ticketing is enabled.');
     }
-    if (process.env.NODE_ENV === 'production') {
+    if (config.environment === 'PRODUCTION') {
       if (config.authUrl && !/^https:\/\//i.test(config.authUrl)) {
         errors.push('TBO_AUTH_URL must use HTTPS in production when live ticketing is enabled.');
       }
@@ -111,22 +205,27 @@ export function validateTboStartupConfig(config: TboConfig): {
       }
     }
     if (isPlaceholder(config.clientId)) {
-      errors.push('TBO_CLIENT_ID is missing or placeholder while TBO_LIVE_TICKETING_ENABLED=true.');
+      errors.push('TBO_CLIENT_ID is missing or placeholder while ticketing is enabled.');
     }
     if (isPlaceholder(config.userName)) {
-      errors.push('TBO_USER_NAME is missing or placeholder while TBO_LIVE_TICKETING_ENABLED=true.');
+      errors.push('TBO_USER_NAME is missing or placeholder while ticketing is enabled.');
     }
     if (isPlaceholder(config.password)) {
-      errors.push('TBO_PASSWORD is required and cannot be placeholder when TBO_LIVE_TICKETING_ENABLED=true.');
+      errors.push('TBO_PASSWORD is required and cannot be placeholder while ticketing is enabled.');
     }
     if (!config.endUserIp || config.endUserIp === '0.0.0.0') {
-      errors.push('TBO_END_USER_IP must be configured when TBO_LIVE_TICKETING_ENABLED=true.');
+      errors.push('TBO_END_USER_IP must be configured when ticketing is enabled.');
     }
     if (
-      process.env.NODE_ENV === 'production' &&
+      config.environment === 'PRODUCTION' &&
       (config.endUserIp === '127.0.0.1' || config.endUserIp.toLowerCase() === 'localhost' || config.endUserIp === '::1')
     ) {
       errors.push('TBO_END_USER_IP cannot be localhost/127.0.0.1 in production mode; configure whitelisted static egress IP.');
+    }
+    if (config.environment === 'STAGING' && config.stagingDemoTicketingEnabled && !config.demoBusinessAccountCode) {
+      errors.push(
+        'TBO_DEMO_BUSINESS_ACCOUNT_CODE is required when TBO_STAGING_DEMO_TICKETING_ENABLED=true.',
+      );
     }
   } else if (process.env.NODE_ENV === 'production') {
     warnings.push(

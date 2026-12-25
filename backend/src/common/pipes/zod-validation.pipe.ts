@@ -32,7 +32,7 @@ export class ZodValidationPipe implements PipeTransform {
           code: e.code,
         }));
         this.logger.warn(
-          `Validation failed for ${metadata.type}: ${JSON.stringify(details)} | Payload: ${JSON.stringify(value)}`,
+          `Validation failed for ${metadata.type}: ${JSON.stringify(details)}`,
         );
         throw new BadRequestException({
           message: 'Validation failed',

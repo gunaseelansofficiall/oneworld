@@ -7,8 +7,6 @@ import { JobsModule } from './jobs/jobs.module';
 import { HealthModule } from './health/health.module';
 import { TboModule } from './integrations/tbo/tbo.module';
 import { AuthModule } from './modules/auth/auth.module';
-import { UsersModule } from './modules/users/users.module';
-import { CustomersModule } from './modules/customers/customers.module';
 import { BusinessAccountsModule } from './modules/business-accounts/business-accounts.module';
 import { FlightsModule } from './modules/flights/flights.module';
 import { BookingsModule } from './modules/bookings/bookings.module';
@@ -28,7 +26,7 @@ import { SupportModule } from './modules/support/support.module';
   imports: [
     ConfigModule.forRoot({
       isGlobal: true,
-      envFilePath: ['.env', '../../.env'],
+      envFilePath: ['.env'],
     }),
     ThrottlerModule.forRoot([
       {
@@ -41,8 +39,6 @@ import { SupportModule } from './modules/support/support.module';
     HealthModule,
     TboModule,
     AuthModule,
-    UsersModule,
-    CustomersModule,
     BusinessAccountsModule,
     FlightsModule,
     BookingsModule,

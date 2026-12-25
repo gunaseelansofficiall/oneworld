@@ -8,6 +8,7 @@ import {
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { TboClient } from '../../integrations/tbo/tbo.client';
+import { canExecutePostBooking, getTboConfig } from '../../integrations/tbo/tbo.config';
 import { EticketPdfService } from '../bookings/eticket-pdf.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { RefundService } from './refund.service';
@@ -44,7 +45,7 @@ export class CancellationService {
   ) {}
 
   private isLivePostBookingEnabled(): boolean {
-    return process.env.TBO_LIVE_TICKETING_ENABLED === 'true';
+    return canExecutePostBooking(getTboConfig());
   }
 
   private buildFlightSummary(booking: any): string {

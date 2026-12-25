@@ -17,6 +17,8 @@ const sharp: any = sharpModule?.default || sharpModule;
 import { BookingStatus } from '../../common/types';
 import { PrismaService } from '../../database/prisma.service';
 import { StorageService } from '../profile/storage.service';
+import { getAppEnvironmentConfig } from '../../config/app-environment';
+import { getTboConfig } from '../../integrations/tbo/tbo.config';
 
 export interface BrandingSnapshot {
   accountType: 'INDIVIDUAL' | 'TRAVEL_AGENCY' | 'CORPORATE';
@@ -37,6 +39,9 @@ export interface BrandingSnapshot {
   gstNumber: string | null;
   taxId: string | null;
   contactPerson: string | null;
+  isDemoTicket?: boolean;
+  environment?: 'STAGING' | 'PRODUCTION';
+  demoNotice?: string;
 }
 
 @Injectable()
@@ -288,13 +293,24 @@ export class EticketPdfService {
 
     this.assertBookingAccess(booking, requestingUser);
 
+    const passengersList = Array.isArray(booking.passengers) ? booking.passengers : [];
+    const issuedTickets = Array.isArray(booking.tickets)
+      ? booking.tickets.filter(
+          (t) => t.status === 'ISSUED' && typeof t.ticketNumber === 'string' && t.ticketNumber.trim().length > 0,
+        )
+      : [];
+    const obIssuedTickets = issuedTickets.filter((t: any) => (t.tripIndicator || 1) === 1);
+    const ibIssuedTickets = issuedTickets.filter((t: any) => t.tripIndicator === 2);
     const hasIssuedTicket =
-      Array.isArray(booking.tickets) &&
-      booking.tickets.some((t) => t.status === 'ISSUED' && Boolean(t.ticketNumber));
+      passengersList.length > 0
+        ? obIssuedTickets.length >= passengersList.length &&
+          (!booking.tboReturnResultIndex || ibIssuedTickets.length >= passengersList.length)
+        : issuedTickets.length > 0;
 
     if (
       booking.status !== BookingStatus.TICKETED ||
       !booking.tboPnr ||
+      (booking.tboReturnResultIndex && !booking.tboReturnPnr) ||
       !hasIssuedTicket
     ) {
       throw new BadRequestException(
@@ -393,7 +409,41 @@ export class EticketPdfService {
       // -----------------------------------------------------------------------
       // 1. HEADER BAR & BRANDING BLOCK
       // -----------------------------------------------------------------------
-      const headerTop = margin;
+      const isDemoTicket = Boolean(
+        snapshot.isDemoTicket ||
+          booking.providerBooking?.rawResponse?._stagingDemoMeta?.isDemoTicket ||
+          getAppEnvironmentConfig().isStaging ||
+          getTboConfig().environment === 'STAGING',
+      );
+      let headerTop = margin;
+      if (isDemoTicket) {
+        doc
+          .save()
+          .rotate(-35, { origin: [pageWidth / 2, doc.page.height / 2] })
+          .font('Helvetica-Bold')
+          .fontSize(30)
+          .fillColor('#dc2626')
+          .fillOpacity(0.12)
+          .text('DEMO / NOT VALID FOR TRAVEL', 40, doc.page.height / 2 - 20, {
+            width: pageWidth - 80,
+            align: 'center',
+          })
+          .restore();
+
+        doc.rect(margin, headerTop, contentWidth, 20).fill('#fef2f2');
+        doc
+          .font('Helvetica-Bold')
+          .fontSize(8.5)
+          .fillColor('#b91c1c')
+          .text(
+            'STAGING DEMO TICKET — NOT VALID FOR TRAVEL',
+            margin,
+            headerTop + 6,
+            { width: contentWidth, align: 'center' },
+          );
+        headerTop += 26;
+      }
+
       const isB2B = snapshot.accountType !== 'INDIVIDUAL';
 
       // Top accent line

@@ -24,6 +24,10 @@ import { NotificationsModule } from '../modules/notifications/notifications.modu
   providers: [
     TestQueueService,
     PendingBookingReconciliationService,
+    {
+      provide: 'BOOKING_RECONCILIATION_SERVICE',
+      useExisting: PendingBookingReconciliationService,
+    },
     ExpiredReservationCleanupService,
     PostBookingWorkersService,
     BullMqBootstrapService,
@@ -32,6 +36,7 @@ import { NotificationsModule } from '../modules/notifications/notifications.modu
   exports: [
     TestQueueService,
     PendingBookingReconciliationService,
+    'BOOKING_RECONCILIATION_SERVICE',
     ExpiredReservationCleanupService,
     PostBookingWorkersService,
     BullMqBootstrapService,

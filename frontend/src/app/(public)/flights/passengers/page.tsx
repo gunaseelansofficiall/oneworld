@@ -27,6 +27,8 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
 import { apiClient } from '@/lib/api-client';
+import { formatCurrency } from '@/lib/utils';
+import { sanitizeFareRuleHtml } from '@/lib/sanitize-html';
 import { PassengerType } from '@/types';
 import { AirlineLogo, AirlineCarrierHeader } from '@/components/flights/airline-logo';
 import { FlightSegmentsBreakdown } from '@/components/flights/flight-segments-breakdown';
@@ -84,9 +86,19 @@ export default function PassengerDetailsPage() {
 
   // UI & Validation State
   const [showPassportFields, setShowPassportFields] = useState(false);
+  const [showGstFields, setShowGstFields] = useState(false);
+  const [gstDetails, setGstDetails] = useState({
+    gstNumber: '',
+    companyName: '',
+    companyAddress: '',
+    companyContactNumber: '',
+    companyEmail: '',
+  });
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [globalError, setGlobalError] = useState<string | null>(null);
   const [ssrData, setSsrData] = useState<any>(null);
+  const [returnSsrData, setReturnSsrData] = useState<any>(null);
+  const [ssrSelections, setSsrSelections] = useState<any[]>([]);
 
   // Confirmation / Booking Draft State
   const [showConfirmationModal, setShowConfirmationModal] = useState(false);
@@ -183,19 +195,34 @@ export default function PassengerDetailsPage() {
 
           setPassengers(initialPax);
 
-          // Fetch SSR options in background
+          // Fetch SSR options for outbound (and return leg if split RT)
           if (parsed.flight?.traceId && parsed.flight?.resultIndex) {
             apiClient
               .post('/flights/ssr', {
                 traceId: parsed.flight.traceId,
-                resultIndex: parsed.flight.resultIndex,
+                resultIndex: parsed.quote?.resultIndex || parsed.flight.resultIndex,
               })
               .then((res: any) => {
                 setSsrData(res?.data || res);
               })
               .catch((err) => {
-                console.warn('SSR query notice:', err?.message || err);
+                console.warn('Outbound SSR query notice:', err?.message || err);
               });
+
+            const returnIdx = parsed.quote?.returnResultIndex || parsed.returnFlight?.resultIndex;
+            if (returnIdx) {
+              apiClient
+                .post('/flights/ssr', {
+                  traceId: parsed.flight.traceId,
+                  resultIndex: returnIdx,
+                })
+                .then((res: any) => {
+                  setReturnSsrData(res?.data || res);
+                })
+                .catch((err) => {
+                  console.warn('Return SSR query notice:', err?.message || err);
+                });
+            }
           }
         } catch (e) {
           console.warn('Error reading booking package from session:', e);
@@ -245,13 +272,74 @@ export default function PassengerDetailsPage() {
           : []),
       ];
   const round2 = (v: number) => Math.round((Number(v) || 0) * 100) / 100;
-  const totalAmount = quote?.fare?.totalSellingPrice
+  const ssrTotalAmount = round2(
+    ssrSelections.reduce((sum, s) => sum + Number(s.price || 0), 0),
+  );
+  const baseTicketAmount = quote?.fare?.totalSellingPrice
     ? round2(quote.fare.totalSellingPrice)
     : round2(
         Number(flight?.fare?.totalSellingPrice || 0) +
           Number(returnFlight?.fare?.totalSellingPrice || 0),
       );
+  const totalAmount = round2(baseTicketAmount + ssrTotalAmount);
   const adultList = passengers.map((p, idx) => ({ ...p, originalIndex: idx })).filter((p) => p.type === PassengerType.ADULT);
+
+  const upsertSsrSelection = (
+    passengerIndex: number,
+    tripIndicator: 1 | 2,
+    type: 'MEAL' | 'BAGGAGE' | 'SEAT',
+    item: any | null,
+  ) => {
+    setSsrSelections((prev) => {
+      const filtered = prev.filter(
+        (s) =>
+          !(
+            s.passengerIndex === passengerIndex &&
+            Number(s.tripIndicator || 1) === tripIndicator &&
+            s.type === type
+          ),
+      );
+      if (!item) return filtered;
+      return [
+        ...filtered,
+        {
+          passengerIndex,
+          segmentIndex: 0,
+          tripIndicator,
+          type,
+          code: item.code,
+          description: item.description || item.code,
+          price: Number(item.price || 0),
+          currency: item.currency || 'INR',
+          origin: item.origin,
+          destination: item.destination,
+          weight: item.weight,
+          wayType: item.wayType,
+          airlineCode: item.airlineCode,
+          flightNumber: item.flightNumber,
+          rowNo: item.rowNo,
+          seatNo: item.seatNo,
+          seatType: item.seatType,
+          seatWayType: item.seatWayType,
+        },
+      ];
+    });
+  };
+
+  const getSelectedSsrCode = (
+    passengerIndex: number,
+    tripIndicator: 1 | 2,
+    type: 'MEAL' | 'BAGGAGE' | 'SEAT',
+  ): string => {
+    return (
+      ssrSelections.find(
+        (s) =>
+          s.passengerIndex === passengerIndex &&
+          Number(s.tripIndicator || 1) === tripIndicator &&
+          s.type === type,
+      )?.code || ''
+    );
+  };
 
   // Update a single passenger field
   const updatePassenger = (index: number, field: keyof PassengerFormData, value: any) => {
@@ -314,15 +402,46 @@ export default function PassengerDetailsPage() {
       if (!p.dateOfBirth) {
         newErrors[`${idx}_dateOfBirth`] = 'Date of birth is required';
       } else {
-        const birth = new Date(p.dateOfBirth);
-        const ageInYears = (Date.now() - birth.getTime()) / (1000 * 60 * 60 * 24 * 365.25);
-
-        if (p.type === PassengerType.ADULT && ageInYears < 12) {
-          newErrors[`${idx}_dateOfBirth`] = 'Adult must be 12+ years old';
-        } else if (p.type === PassengerType.CHILD && (ageInYears < 2 || ageInYears >= 12)) {
-          newErrors[`${idx}_dateOfBirth`] = 'Child age must be between 2 and 11 years';
-        } else if (p.type === PassengerType.INFANT && (ageInYears < 0 || ageInYears >= 2)) {
-          newErrors[`${idx}_dateOfBirth`] = 'Infant age must be under 2 years';
+        const calcAgeOn = (dobStr: string, refStr: string): number | null => {
+          const [dy, dm, dd] = dobStr.split('-').map(Number);
+          const [ry, rm, rd] = refStr.split('-').map(Number);
+          const dt = new Date(Date.UTC(dy, dm - 1, dd));
+          if (dt.getUTCFullYear() !== dy || dt.getUTCMonth() !== dm - 1 || dt.getUTCDate() !== dd) {
+            return null;
+          }
+          if (dy > ry || (dy === ry && (dm > rm || (dm === rm && dd > rd)))) return -1;
+          let age = ry - dy;
+          if (rm < dm || (rm === dm && rd < dd)) age -= 1;
+          return age;
+        };
+        const todayStr = new Date().toISOString().slice(0, 10);
+        const travelDates = [
+          searchParams?.departureDate || todayStr,
+          ...(searchParams?.returnDate ? [searchParams.returnDate] : []),
+        ];
+        const ageToday = calcAgeOn(p.dateOfBirth, todayStr);
+        if (ageToday === null) {
+          newErrors[`${idx}_dateOfBirth`] = 'Invalid calendar date of birth';
+        } else if (ageToday < 0) {
+          newErrors[`${idx}_dateOfBirth`] = 'Date of birth cannot be in the future';
+        } else {
+          for (const td of travelDates) {
+            const ageOnTravel = calcAgeOn(p.dateOfBirth, td);
+            if (ageOnTravel === null || ageOnTravel < 0) {
+              newErrors[`${idx}_dateOfBirth`] = `Date of birth cannot be after travel date (${td})`;
+              break;
+            }
+            if (p.type === PassengerType.ADULT && ageOnTravel < 12) {
+              newErrors[`${idx}_dateOfBirth`] = `Adult must be 12+ years old on travel date (${td})`;
+              break;
+            } else if (p.type === PassengerType.CHILD && (ageOnTravel < 2 || ageOnTravel >= 12)) {
+              newErrors[`${idx}_dateOfBirth`] = `Child must be 2–11 years old on travel date (${td})`;
+              break;
+            } else if (p.type === PassengerType.INFANT && ageOnTravel >= 2) {
+              newErrors[`${idx}_dateOfBirth`] = `Infant must be under 2 years old on travel date (${td})`;
+              break;
+            }
+          }
         }
       }
 
@@ -357,11 +476,24 @@ export default function PassengerDetailsPage() {
           ? { businessAccountId: bookingPackage.businessAccountId }
           : {}),
         ...(bookingPackage?.waiveMarkup ? { waiveMarkup: true } : {}),
+        departureDate: searchParams?.departureDate,
+        ...(searchParams?.returnDate ? { returnDate: searchParams.returnDate } : {}),
         contact: {
           email: contact.email.trim(),
           countryCode: contact.countryCode,
           phone: contact.phone.replace(/\D/g, ''),
         },
+        ...(showGstFields && gstDetails.gstNumber.trim()
+          ? {
+              gstDetails: {
+                gstNumber: gstDetails.gstNumber.trim().toUpperCase(),
+                companyName: gstDetails.companyName.trim(),
+                companyAddress: gstDetails.companyAddress.trim() || undefined,
+                companyContactNumber: gstDetails.companyContactNumber.replace(/\D/g, '') || undefined,
+                companyEmail: gstDetails.companyEmail.trim() || undefined,
+              },
+            }
+          : {}),
         passengers: passengers.map((p, idx) => ({
           type: p.type,
           title: p.title,
@@ -375,7 +507,7 @@ export default function PassengerDetailsPage() {
           passportExpiry: p.passportExpiry || undefined,
           passportIssueCountry: p.passportIssueCountry || undefined,
         })),
-        ssrSelections: [],
+        ssrSelections,
       };
 
       const res: any = await apiClient.post('/bookings/validate', payload);
@@ -429,6 +561,17 @@ export default function PassengerDetailsPage() {
           countryCode: contact.countryCode,
           phone: contact.phone.replace(/\D/g, ''),
         },
+        ...(showGstFields && gstDetails.gstNumber.trim()
+          ? {
+              gstDetails: {
+                gstNumber: gstDetails.gstNumber.trim().toUpperCase(),
+                companyName: gstDetails.companyName.trim(),
+                companyAddress: gstDetails.companyAddress.trim() || undefined,
+                companyContactNumber: gstDetails.companyContactNumber.replace(/\D/g, '') || undefined,
+                companyEmail: gstDetails.companyEmail.trim() || undefined,
+              },
+            }
+          : {}),
         passengers: passengers.map((p, idx) => ({
           type: p.type,
           title: p.title,
@@ -442,7 +585,7 @@ export default function PassengerDetailsPage() {
           passportExpiry: p.passportExpiry || undefined,
           passportIssueCountry: p.passportIssueCountry || undefined,
         })),
-        ssrSelections: [],
+        ssrSelections,
         paymentMethod: paymentMethod,
         flightDetails: {
           airlineCode: flight.airlineCode,
@@ -687,8 +830,7 @@ export default function PassengerDetailsPage() {
                       <div
                         className="whitespace-pre-line text-[11px]"
                         dangerouslySetInnerHTML={{
-                          __html: String(r.fareRuleDetail || 'Standard airline rules apply.')
-                            .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, ''),
+                          __html: sanitizeFareRuleHtml(r.fareRuleDetail),
                         }}
                       />
                     </div>
@@ -945,22 +1087,189 @@ export default function PassengerDetailsPage() {
               })}
             </div>
 
-            {/* Optional SSR Inflight Services notice */}
-            <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-card space-y-2">
-              <div className="flex items-center space-x-2 text-slate-800 font-bold text-sm">
-                <Luggage className="w-4 h-4 text-brand-800" />
-                <span>Baggage & Inflight Services</span>
+            {/* SSR Ancillary Selection (Meals, Extra Baggage, Seats — Outbound & Return) */}
+            <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-card space-y-4">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center space-x-2 text-slate-800 font-bold text-sm">
+                  <Luggage className="w-4 h-4 text-brand-800" />
+                  <span>Baggage, Meals & Seat Selection (SSR)</span>
+                </div>
+                {ssrTotalAmount > 0 && (
+                  <Badge variant="outline" className="bg-brand-50 text-brand-800 border-brand-200 text-xs">
+                    Add-ons: {formatCurrency(ssrTotalAmount)}
+                  </Badge>
+                )}
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                 <div className="p-3 bg-slate-50 rounded-lg border border-slate-200">
                   <div className="font-semibold text-slate-800">Check-in Baggage</div>
-                  <div className="text-slate-500">15 Kg per adult/child included in ticket fare</div>
+                  <div className="text-slate-500">
+                    {ssrData?.includedBaggage?.checkIn || '15 Kg'} per adult/child included
+                  </div>
                 </div>
                 <div className="p-3 bg-slate-50 rounded-lg border border-slate-200">
                   <div className="font-semibold text-slate-800">Cabin Baggage</div>
-                  <div className="text-slate-500">7 Kg complimentary hand luggage per traveler</div>
+                  <div className="text-slate-500">
+                    {ssrData?.includedBaggage?.cabin || '7 Kg'} complimentary hand luggage
+                  </div>
                 </div>
               </div>
+
+              {(ssrData?.hasAncillaries || returnSsrData?.hasAncillaries) && (
+                <div className="space-y-3 pt-2 border-t border-slate-100">
+                  {[
+                    ...(ssrData?.hasAncillaries ? [{ leg: 1 as const, label: 'Outbound', data: ssrData }] : []),
+                    ...(returnSsrData?.hasAncillaries ? [{ leg: 2 as const, label: 'Return', data: returnSsrData }] : []),
+                  ].map((legBlock) => (
+                    <div key={legBlock.leg} className="space-y-2">
+                      <div className="text-xs font-bold uppercase text-slate-600">
+                        {legBlock.label} Ancillaries
+                      </div>
+                      {passengers.map((pax, paxIdx) => {
+                        const isInfant = pax.type === PassengerType.INFANT;
+                        return (
+                          <div
+                            key={`${legBlock.leg}-${paxIdx}`}
+                            className="p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-2"
+                          >
+                            <div className="text-xs font-semibold text-slate-800">
+                              {pax.firstName || `Passenger ${paxIdx + 1}`} ({pax.type})
+                            </div>
+                            <div className="grid grid-cols-1 md:grid-cols-3 gap-2 text-xs">
+                              {legBlock.data.meals?.length > 0 && (
+                                <select
+                                  aria-label={`${legBlock.label} Meal for passenger ${paxIdx + 1}`}
+                                  className="rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs"
+                                  value={getSelectedSsrCode(paxIdx, legBlock.leg, 'MEAL')}
+                                  onChange={(e) => {
+                                    const chosen =
+                                      legBlock.data.meals.find((m: any) => m.code === e.target.value) ||
+                                      null;
+                                    upsertSsrSelection(paxIdx, legBlock.leg, 'MEAL', chosen);
+                                  }}
+                                >
+                                  <option value="">No Meal Add-on</option>
+                                  {legBlock.data.meals.map((m: any) => (
+                                    <option key={m.code} value={m.code}>
+                                      {m.description} ({formatCurrency(m.price || 0)})
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                              {!isInfant && legBlock.data.baggage?.length > 0 && (
+                                <select
+                                  aria-label={`${legBlock.label} Baggage for passenger ${paxIdx + 1}`}
+                                  className="rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs"
+                                  value={getSelectedSsrCode(paxIdx, legBlock.leg, 'BAGGAGE')}
+                                  onChange={(e) => {
+                                    const chosen =
+                                      legBlock.data.baggage.find((b: any) => b.code === e.target.value) ||
+                                      null;
+                                    upsertSsrSelection(paxIdx, legBlock.leg, 'BAGGAGE', chosen);
+                                  }}
+                                >
+                                  <option value="">No Extra Baggage</option>
+                                  {legBlock.data.baggage.map((b: any) => (
+                                    <option key={b.code} value={b.code}>
+                                      {b.description} ({formatCurrency(b.price || 0)})
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                              {!isInfant && legBlock.data.seats?.length > 0 && (
+                                <select
+                                  aria-label={`${legBlock.label} Seat for passenger ${paxIdx + 1}`}
+                                  className="rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs"
+                                  value={getSelectedSsrCode(paxIdx, legBlock.leg, 'SEAT')}
+                                  onChange={(e) => {
+                                    const chosen =
+                                      legBlock.data.seats.find((s: any) => s.code === e.target.value) ||
+                                      null;
+                                    upsertSsrSelection(paxIdx, legBlock.leg, 'SEAT', chosen);
+                                  }}
+                                >
+                                  <option value="">No Seat Selection</option>
+                                  {legBlock.data.seats.slice(0, 60).map((s: any) => (
+                                    <option key={s.code} value={s.code}>
+                                      Seat {s.code} ({formatCurrency(s.price || 0)})
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Optional GST Billing Details */}
+            <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-card space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="text-slate-800 font-bold text-sm">Company GST Details (Optional)</div>
+                <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={showGstFields}
+                    onChange={(e) => setShowGstFields(e.target.checked)}
+                  />
+                  <span>Add GSTIN for tax invoice</span>
+                </label>
+              </div>
+              {showGstFields && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2">
+                  <Input
+                    label="GST Number (15-char GSTIN)"
+                    placeholder="27ABCDE1234F1Z5"
+                    maxLength={15}
+                    value={gstDetails.gstNumber}
+                    onChange={(e) =>
+                      setGstDetails((prev) => ({ ...prev, gstNumber: e.target.value.toUpperCase() }))
+                    }
+                  />
+                  <Input
+                    label="Company Name"
+                    placeholder="Acme Travels Pvt Ltd"
+                    value={gstDetails.companyName}
+                    onChange={(e) =>
+                      setGstDetails((prev) => ({ ...prev, companyName: e.target.value }))
+                    }
+                  />
+                  <Input
+                    label="Company Email"
+                    type="email"
+                    placeholder="accounts@company.com"
+                    value={gstDetails.companyEmail}
+                    onChange={(e) =>
+                      setGstDetails((prev) => ({ ...prev, companyEmail: e.target.value }))
+                    }
+                  />
+                  <Input
+                    label="Company Phone"
+                    placeholder="9876543210"
+                    value={gstDetails.companyContactNumber}
+                    onChange={(e) =>
+                      setGstDetails((prev) => ({
+                        ...prev,
+                        companyContactNumber: e.target.value.replace(/\D/g, ''),
+                      }))
+                    }
+                  />
+                  <div className="md:col-span-2">
+                    <Input
+                      label="Company Address"
+                      placeholder="Registered office address"
+                      value={gstDetails.companyAddress}
+                      onChange={(e) =>
+                        setGstDetails((prev) => ({ ...prev, companyAddress: e.target.value }))
+                      }
+                    />
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 
