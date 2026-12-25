@@ -32,6 +32,8 @@ export const CreateTravelAgencySchema = z.object({
   initialAllocation: z.number().min(0).optional().default(0),
   markupPercentage: z.number().min(0).max(100).default(3.5),
   notes: z.string().optional(),
+  loginEmail: z.string().email('Valid login email is required').toLowerCase().trim().optional(),
+  password: z.string().min(8, 'Password must be at least 8 characters').optional(),
 });
 
 export const CreateCorporateCompanySchema = z.object({
@@ -51,6 +53,8 @@ export const CreateCorporateCompanySchema = z.object({
   initialAllocation: z.number().min(0).optional().default(0),
   markupPercentage: z.number().min(0).max(100).default(3.5),
   notes: z.string().optional(),
+  loginEmail: z.string().email('Valid login email is required').toLowerCase().trim().optional(),
+  password: z.string().min(8, 'Password must be at least 8 characters').optional(),
 });
 
 export const UpdateBusinessAccountSchema = z.object({
